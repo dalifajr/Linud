@@ -8,6 +8,8 @@ Dokumentasi lengkap langkah demi langkah untuk menginstal **Windows 11 Pro** (at
 
 ## Daftar Isi
 
+- [Cara Cepat (Pakai Script CLI Otomatis `linud.sh`)](#cara-cepat-pakai-script-cli-otomatis-linudsh)
+- [Mengapa File dari Rescue Mode Bisa Dipakai di Mode Biasa?](#mengapa-file-dari-rescue-mode-bisa-dipakai-di-mode-biasa)
 - [Mengapa Tidak Bisa Langsung Menjalankan `reinstall.sh` di Linode?](#mengapa-tidak-bisa-langsung-menjalankan-reinstallsh-di-linode)
 - [Prasyarat](#prasyarat)
 - [Tahap 1: Konfigurasi Disk & Profile di Panel Linode](#tahap-1-konfigurasi-disk--profile-di-panel-linode)
@@ -19,6 +21,31 @@ Dokumentasi lengkap langkah demi langkah untuk menginstal **Windows 11 Pro** (at
 - [Tahap 7: Pantau Windows Setup (Glish) & Login RDP](#tahap-7-pantau-windows-setup-glish--login-rdp)
 - [Struktur File Proyek](#struktur-file-proyek)
 - [Troubleshooting Singkat](#troubleshooting-singkat)
+
+---
+
+## Cara Cepat (Pakai Script CLI Otomatis `linud.sh`)
+
+Repositori ini menyediakan satu skrip CLI interaktif **[`linud.sh`](linud.sh)** yang otomatis mendeteksi lingkungan Anda (**Rescue Mode**, **Linux Normal**, atau **Alpine Installer**) dan menyediakan menu untuk seluruh proses dari awal sampai akhir — termasuk pilihan puluhan edisi **Windows** (Windows 11, 10, Server 2008 R2–2025, 8.1/8/7, Custom ISO) dan **Linux** (Debian, Ubuntu, Alpine, Rocky, Alma, CentOS, Fedora, Arch, Kali, openSUSE, dll.).
+
+Setelah selesai [Tahap 1](#tahap-1-konfigurasi-disk--profile-di-panel-linode) dan masuk **Rescue Mode** ([Tahap 2](#tahap-2-masuk-rescue-mode--aktifkan-ssh)), cukup jalankan:
+
+```sh
+curl -fsSLO https://raw.githubusercontent.com/Khoiru-rozikin19/Linud/main/linud.sh
+sh linud.sh
+```
+
+Alur pemakaiannya menggunakan skrip yang sama:
+1. **Di Rescue Mode:** pilih **Menu 3** (`Siapkan Partisi MBR + Debian 12 + GRUB`). Skrip akan mempartisi `/dev/sdc`, menginstal Debian 12 + GRUB MBR, sekaligus **menyalin dirinya sendiri ke `/root/linud.sh` dan `/usr/local/bin/linud`** di dalam disk permanen sebelum unmount.
+2. **Reboot keluar dari Rescue Mode (`Direct Disk`):** login SSH ke Debian baru, lalu cukup ketik **`linud`** (tanpa perlu download ulang!) dan pilih **Menu 4** untuk memilih OS (Windows 11 / 10 / Server / Linux) lalu reboot.
+3. **Jika di Alpine Installer terkena error `INTEL NIC`:** login SSH sebagai `administrator`, jalankan ulang `curl -fsSLO https://raw.githubusercontent.com/Khoiru-rozikin19/Linud/main/linud.sh && sh linud.sh` dan pilih **Menu 6**.
+
+---
+
+## Mengapa File dari Rescue Mode Bisa Dipakai di Mode Biasa?
+
+- File yang disimpan di folder live/RAM Rescue Mode (misalnya `/root` atau `/tmp` milik Finnix) **akan hilang** setelah reboot ke mode biasa.
+- File yang disimpan **ke dalam partisi disk yang sudah di-mount** (misalnya `/mnt/root/linud.sh` saat `/dev/sdc1` di-mount ke `/mnt`) **tetap ada dan bisa langsung dijalankan** (`/root/linud.sh`) setelah reboot ke OS pada disk tersebut.
 
 ---
 
@@ -314,6 +341,7 @@ lalu otomatis me-reboot VPS untuk masuk ke **Windows Setup**.
 | File | Lingkungan Eksekusi | Fungsi |
 | :--- | :--- | :--- |
 | `README.md` | Referensi utama | Panduan lengkap step-by-step dari panel Linode hingga RDP |
+| [`linud.sh`](linud.sh) | **Semua tahap** (Rescue Mode, Linux Normal, Alpine Installer) | CLI menu interaktif all-in-one (otomatisasi Rescue Mode, pilihan lengkap Windows & Linux, fix Intel NIC) |
 | [`scripts/rescue-prepare-debian.sh`](scripts/rescue-prepare-debian.sh) | **Linode Rescue Mode** (Finnix) | Membuat partisi MBR `/dev/sdc1`, install Debian 12 minimal + GRUB MBR |
 | [`scripts/install-windows.sh`](scripts/install-windows.sh) | **VPS Debian Biasa** (`Direct Disk`) | Download `reinstall.sh` dan menyiapkan instalasi Windows 11 Pro |
 | [`scripts/fix-intel-nic-and-retry.sh`](scripts/fix-intel-nic-and-retry.sh) | **Alpine Installer** (saat error `add_driver_intel_nic`) | Skip `add_driver_intel_nic` di `/trans.sh` dan jalankan ulang `sudo -n /trans.sh` |
