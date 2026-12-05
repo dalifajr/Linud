@@ -1,21 +1,35 @@
 #!/bin/bash
-# <UDF name="win_image" label="Windows Image Name" default="Windows 11 Pro" example="Windows 11 Pro" />
-# <UDF name="win_lang" label="Windows Language" default="en-us" example="en-us" />
-# <UDF name="win_user" label="Windows Username" default="administrator" example="administrator" />
-# <UDF name="win_pass" label="Windows Administrator Password" example="StrongPass123!" />
-# <UDF name="rdp_port" label="Windows RDP Port" default="3389" example="3389" />
-# <UDF name="ssh_port" label="Alpine Temporary SSH Port" default="22" example="22" />
-# <UDF name="allow_ping" label="Allow ICMP Ping (1=Yes, 0=No)" default="1" oneof="1,0" />
-# <UDF name="root_pass" label="Temporary Debian Root Password" example="TempRootPass123!" />
+# <UDF name="reinstall_mode" label="OS Install Mode" oneOf="windows,windows-iso,linux,dd" default="windows" />
+# <UDF name="win_image" label="Windows Edition (Preset)" oneOf="Windows 11 Pro,Windows 11 Enterprise LTSC 2024,Windows 11 IoT Enterprise LTSC 2024,Windows 10 Pro,Windows 10 Enterprise LTSC 2021,Windows 10 IoT Enterprise LTSC 2021,Windows Server 2025 ServerStandard,Windows Server 2025 ServerDatacenter,Windows Server 2022 ServerStandard,Windows Server 2022 ServerDatacenter,Windows Server 2019 ServerStandard,Windows Server 2016 ServerStandard" default="Windows 11 Pro" />
+# <UDF name="custom_win_image" label="Custom Windows Edition Name (Overrides Preset if filled)" default="" example="Windows 11 Pro for Workstations" />
+# <UDF name="win_lang" label="Windows Language (--lang)" oneOf="en-us,en-gb,ja-jp,zh-cn,zh-tw,de-de,fr-fr,es-es,ko-kr,ru-ru" default="en-us" />
+# <UDF name="os_user" label="Target OS Username (--username, e.g. administrator or root)" default="administrator" example="administrator" />
+# <UDF name="os_pass" label="Target OS Password (--password, also Alpine SSH pass)" example="StrongPass123!" />
+# <UDF name="rdp_port" label="Windows RDP Port (--rdp-port)" default="3389" example="3389" />
+# <UDF name="ssh_port" label="SSH Port / Alpine Temp SSH (--ssh-port)" default="22" example="22" />
+# <UDF name="allow_ping" label="Allow ICMP Ping in Windows Firewall" oneOf="1,0" default="1" />
+# <UDF name="custom_iso_url" label="Custom Windows ISO / Magnet URL (for windows-iso mode)" default="" example="https://example.com/win11.iso" />
+# <UDF name="linux_distro" label="Linux Distro (for linux mode)" oneOf="debian,ubuntu,alpine,rocky,almalinux,centos,fedora,arch,kali,opensuse" default="debian" />
+# <UDF name="linux_version" label="Linux Version (for linux mode, blank=latest)" default="12" example="12, 24.04, 9" />
+# <UDF name="linux_extra_flag" label="Linux Extra Flag" oneOf="none,--minimal" default="none" />
+# <UDF name="dd_img_url" label="Custom DD Image URL / Magnet (for dd mode)" default="" example="https://example.com/disk.raw.gz" />
+# <UDF name="ssh_key" label="SSH Public Key (optional, for Linux mode & Debian Stage 2)" default="" example="ssh-ed25519 AAAA..." />
+# <UDF name="auto_patch_nic" label="Auto-Patch Intel e1000 NIC in reinstall.sh" oneOf="1,0" default="1" />
+# <UDF name="auto_reboot" label="Auto-Reboot to Alpine Installer after reinstall.sh" oneOf="1,0" default="1" />
+# <UDF name="root_pass" label="Temporary Debian Bootstrap Root Password (blank=auto)" default="" example="Leave blank to auto-generate" />
 # <UDF name="debian_mirror" label="Debian APT Mirror" default="http://deb.debian.org/debian" />
 
 # Linud Zero-LISH Dual-Disk Bootstrap StackScript (Stage 1)
-# Dijalankan otomatis pada Disk A (Debian 12 sementara) untuk menyiapkan Disk B (raw):
-#   1. Partisi MBR + Debian 12 minimal + GRUB MBR di Disk B (/dev/sdb)
-#   2. Tanam systemd oneshot 'linud-stage2.service' (auto-patch Intel NIC + bin456789/reinstall)
-#   3. Verifikasi GRUB_MBR_OK -> unmount bersih -> poweroff (sinyal selesai ke linud-api.sh)
+# Mendukung seluruh mode bin456789/reinstall (windows, windows-iso, linux, dd) via UDF:
+#   - Mode A (Dual-Disk via linud-api.sh deploy/create — /dev/sdb raw terdeteksi):
+#     1. Partisi MBR + Debian 12 minimal + GRUB MBR di Disk B (/dev/sdb)
+#     2. Tanam systemd oneshot 'linud-stage2.service' berisi seluruh konfigurasi UDF reinstall.sh
+#     3. Verifikasi GRUB_MBR_OK -> unmount bersih -> poweroff (sinyal selesai ke linud-api.sh)
+#   - Mode B (Single-Disk launch langsung dari Linode Cloud Manager UI):
+#     Menyimpan konfigurasi UDF ke /root/.linud-reinstall.conf + pasang /usr/local/bin/linud
+#     tanpa crash, disertai instruksi lanjutan.
 #
-# Jika terjadi kegagalan, skrip TIDAK akan memanggil poweroff agar log dapat diperiksa di:
+# Jika terjadi kegagalan pada Mode A, skrip TIDAK akan memanggil poweroff agar log dapat diperiksa di:
 #   /var/log/linud-bootstrap.log
 
 set -euo pipefail
@@ -26,15 +40,29 @@ exec > >(tee -a "$LOG_FILE") 2>&1
 
 LINUD_REPO_RAW="https://raw.githubusercontent.com/dalifajr/Linud/main"
 TARGET_DISK="${TARGET_DISK:-/dev/sdb}"
+
+# Nilai UDF (Linode mengekspor nama UDF dalam HURUF BESAR)
+REINSTALL_MODE="${REINSTALL_MODE:-windows}"
 WIN_IMAGE="${WIN_IMAGE:-Windows 11 Pro}"
+CUSTOM_WIN_IMAGE="${CUSTOM_WIN_IMAGE:-}"
 WIN_LANG="${WIN_LANG:-en-us}"
-WIN_USER="${WIN_USER:-administrator}"
-WIN_PASS="${WIN_PASS:-}"
+OS_USER="${OS_USER:-administrator}"
+OS_PASS="${OS_PASS:-${WIN_PASS:-}}"
 RDP_PORT="${RDP_PORT:-3389}"
 SSH_PORT="${SSH_PORT:-22}"
 ALLOW_PING="${ALLOW_PING:-1}"
+CUSTOM_ISO_URL="${CUSTOM_ISO_URL:-}"
+LINUX_DISTRO="${LINUX_DISTRO:-debian}"
+LINUX_VERSION="${LINUX_VERSION:-12}"
+LINUX_EXTRA_FLAG="${LINUX_EXTRA_FLAG:-none}"
+DD_IMG_URL="${DD_IMG_URL:-}"
+SSH_KEY="${SSH_KEY:-}"
+AUTO_PATCH_NIC="${AUTO_PATCH_NIC:-1}"
+AUTO_REBOOT="${AUTO_REBOOT:-1}"
 ROOT_PASS="${ROOT_PASS:-}"
 DEBIAN_MIRROR="${DEBIAN_MIRROR:-http://deb.debian.org/debian}"
+
+FINAL_WIN_IMAGE="${CUSTOM_WIN_IMAGE:-$WIN_IMAGE}"
 
 log() {
     printf "[%s] %s\n" "$(date -u '+%Y-%m-%d %H:%M:%S UTC')" "$1"
@@ -49,27 +77,112 @@ cleanup_mounts() {
 }
 trap cleanup_mounts EXIT INT TERM
 
+write_stage2_env() {
+    local dest="$1"
+    umask 077
+    {
+        printf 'REINSTALL_MODE=%q\n' "$REINSTALL_MODE"
+        printf 'WIN_IMAGE=%q\n' "$FINAL_WIN_IMAGE"
+        printf 'WIN_LANG=%q\n' "$WIN_LANG"
+        printf 'OS_USER=%q\n' "$OS_USER"
+        printf 'OS_PASS=%q\n' "$OS_PASS"
+        printf 'RDP_PORT=%q\n' "$RDP_PORT"
+        printf 'SSH_PORT=%q\n' "$SSH_PORT"
+        printf 'ALLOW_PING=%q\n' "$ALLOW_PING"
+        printf 'CUSTOM_ISO_URL=%q\n' "$CUSTOM_ISO_URL"
+        printf 'LINUX_DISTRO=%q\n' "$LINUX_DISTRO"
+        printf 'LINUX_VERSION=%q\n' "$LINUX_VERSION"
+        printf 'LINUX_EXTRA_FLAG=%q\n' "$LINUX_EXTRA_FLAG"
+        printf 'DD_IMG_URL=%q\n' "$DD_IMG_URL"
+        printf 'SSH_KEY=%q\n' "$SSH_KEY"
+        printf 'AUTO_PATCH_NIC=%q\n' "$AUTO_PATCH_NIC"
+        printf 'AUTO_REBOOT=%q\n' "$AUTO_REBOOT"
+    } > "$dest"
+    chmod 600 "$dest"
+    umask 022
+}
+
 log "=== LINUD STACKSCRIPT BOOTSTRAP (STAGE 1) DIMULAI ==="
+log "Mode reinstall: $REINSTALL_MODE | Target OS: $([ "$REINSTALL_MODE" = "linux" ] && echo "$LINUX_DISTRO $LINUX_VERSION" || echo "$FINAL_WIN_IMAGE")"
 
-if [ -z "$WIN_PASS" ] || [ -z "$ROOT_PASS" ]; then
-    log "ERROR: WIN_PASS dan ROOT_PASS wajib diisi melalui UDF / stackscript_data."
-    exit 1
+# Validasi parameter per mode
+case "$REINSTALL_MODE" in
+    windows)
+        if [ -z "$OS_PASS" ]; then
+            log "ERROR: OS_PASS wajib diisi untuk mode 'windows'."
+            exit 1
+        fi
+        ;;
+    windows-iso)
+        if [ -z "$CUSTOM_ISO_URL" ] || [ -z "$OS_PASS" ]; then
+            log "ERROR: CUSTOM_ISO_URL dan OS_PASS wajib diisi untuk mode 'windows-iso'."
+            exit 1
+        fi
+        ;;
+    linux)
+        if [ -z "$OS_PASS" ] && [ -z "$SSH_KEY" ]; then
+            log "ERROR: Minimal salah satu dari OS_PASS atau SSH_KEY wajib diisi untuk mode 'linux'."
+            exit 1
+        fi
+        ;;
+    dd)
+        if [ -z "$DD_IMG_URL" ]; then
+            log "ERROR: DD_IMG_URL wajib diisi untuk mode 'dd'."
+            exit 1
+        fi
+        ;;
+    *)
+        log "ERROR: REINSTALL_MODE '$REINSTALL_MODE' tidak valid (harus windows, windows-iso, linux, atau dd)."
+        exit 1
+        ;;
+esac
+
+if [ -z "$ROOT_PASS" ]; then
+    ROOT_PASS="Ln9@$(LC_ALL=C tr -dc 'A-Za-z0-9' </dev/urandom 2>/dev/null | head -c 14 || date +%s)"
+    log "ROOT_PASS kosong; password root sementara Debian dibuat otomatis."
 fi
 
-# Pastikan target disk valid dan BUKAN disk root aktif
-if [ ! -b "$TARGET_DISK" ]; then
-    log "ERROR: Target disk '$TARGET_DISK' tidak ditemukan. Daftar block device:"
-    lsblk
-    exit 1
-fi
-
+# Deteksi apakah berjalan dalam Mode A (Dual-Disk: Disk B /dev/sdb raw tersedia)
+# atau Mode B (Single-Disk: di-launch langsung dari Cloud Manager UI)
 ROOT_SRC="$(findmnt -no SOURCE / 2>/dev/null || awk '$2 == "/" {print $1; exit}' /proc/mounts)"
 ROOT_DISK_NAME="$(lsblk -no PKNAME "$ROOT_SRC" 2>/dev/null | head -n 1 || true)"
 [ -z "$ROOT_DISK_NAME" ] && ROOT_DISK_NAME="$(basename "$ROOT_SRC" | sed 's/[0-9]*$//')"
 TARGET_DISK_NAME="$(basename "$TARGET_DISK")"
 
-if [ "$TARGET_DISK_NAME" = "$ROOT_DISK_NAME" ]; then
-    log "ERROR: Target disk ($TARGET_DISK) sama dengan disk root aktif ($ROOT_SRC). Dibatalkan demi keamanan!"
+if [ ! -b "$TARGET_DISK" ] || [ "$TARGET_DISK_NAME" = "$ROOT_DISK_NAME" ]; then
+    log "INFO: Disk B ($TARGET_DISK) tidak ditemukan (terdeteksi mode Single-Disk dari Cloud Manager UI)."
+    log "      Linode Cloud Manager membuat 1 disk ext4 aktif tanpa Disk B raw, sehingga konversi ke Direct Disk"
+    log "      harus dipicu dari luar VPS menggunakan linud-api.sh (atau via Rescue Mode)."
+    write_stage2_env /root/.linud-reinstall.conf
+    curl -fsSL "$LINUD_REPO_RAW/linud.sh" -o /root/linud.sh 2>/dev/null || true
+    if [ -f /root/linud.sh ]; then
+        chmod +x /root/linud.sh
+        cp -f /root/linud.sh /usr/local/bin/linud
+        chmod +x /usr/local/bin/linud
+    fi
+    cat > /etc/motd <<'MOTD'
+========================================================================
+ LINUD STACKSCRIPT — MODE SINGLE-DISK (CLOUD MANAGER UI LAUNCH)
+========================================================================
+ Seluruh konfigurasi reinstall.sh dari UDF sudah tersimpan di:
+   /root/.linud-reinstall.conf
+
+ Karena instance dibuat lewat UI Cloud Manager (single ext4 disk tanpa
+ Disk B raw), jalankan dari PC lokal Anda untuk otomatisasi penuh 100%:
+   bash scripts/linud-api.sh deploy --id <LINODE_ID>
+
+ Atau gunakan Rescue Mode + perintah 'linud' sesuai README.md.
+ Log lengkap: /var/log/linud-bootstrap.log
+========================================================================
+MOTD
+    log "Konfigurasi UDF disimpan di /root/.linud-reinstall.conf. Selesai (tidak poweroff)."
+    exit 0
+fi
+
+# Cek bahwa target disk tidak memiliki partisi yang sedang di-mount
+if lsblk -no MOUNTPOINT "$TARGET_DISK" 2>/dev/null | grep -q '[^[:space:]]'; then
+    log "ERROR: Target disk $TARGET_DISK memiliki partisi yang sedang di-mount. Dibatalkan demi keamanan!"
+    lsblk "$TARGET_DISK"
     exit 1
 fi
 
@@ -152,6 +265,14 @@ grub-install --target=i386-pc --recheck "$TARGET_DISK"
 update-grub
 CHROOT
 
+# Tambahkan SSH Public Key opsional ke Debian Stage 2 untuk akses darurat
+if [ -n "$SSH_KEY" ]; then
+    mkdir -p /mnt/root/.ssh
+    chmod 700 /mnt/root/.ssh
+    printf '%s\n' "$SSH_KEY" >> /mnt/root/.ssh/authorized_keys
+    chmod 600 /mnt/root/.ssh/authorized_keys
+fi
+
 log "[7/7] Menyalin linud.sh dan menanam linud-stage2.service ke Disk B..."
 curl -fsSL "$LINUD_REPO_RAW/linud.sh" -o /mnt/root/linud.sh || true
 if [ -f /mnt/root/linud.sh ]; then
@@ -160,19 +281,7 @@ if [ -f /mnt/root/linud.sh ]; then
     chmod +x /mnt/usr/local/bin/linud
 fi
 
-# Tulis konfigurasi Stage 2 secara aman (quoted) dengan izin 600
-umask 077
-{
-    printf 'WIN_IMAGE=%q\n' "$WIN_IMAGE"
-    printf 'WIN_LANG=%q\n' "$WIN_LANG"
-    printf 'WIN_USER=%q\n' "$WIN_USER"
-    printf 'WIN_PASS=%q\n' "$WIN_PASS"
-    printf 'RDP_PORT=%q\n' "$RDP_PORT"
-    printf 'SSH_PORT=%q\n' "$SSH_PORT"
-    printf 'ALLOW_PING=%q\n' "$ALLOW_PING"
-} > /mnt/root/.linud-stage2.env
-chmod 600 /mnt/root/.linud-stage2.env
-umask 022
+write_stage2_env /mnt/root/.linud-stage2.env
 
 mkdir -p /mnt/usr/local/sbin
 cat > /mnt/usr/local/sbin/linud-stage2.sh <<'STAGE2'
@@ -225,48 +334,94 @@ log "Mengunduh reinstall.sh terbaru..."
 curl -fsSLO "$REINSTALL_URL"
 
 # Auto-patch Intel NIC e1000 (0x8086:0x100e) agar tidak gagal scrape Intel di Alpine Installer
-is_intel_e1000=0
-for dev_dir in /sys/class/net/e*/device; do
-    [ -r "$dev_dir/vendor" ] && [ -r "$dev_dir/device" ] || continue
-    v="$(cat "$dev_dir/vendor" 2>/dev/null || true)"
-    d="$(cat "$dev_dir/device" 2>/dev/null || true)"
-    case "$v:$d" in
-        *8086*:*100e*|*8086*:*100E*) is_intel_e1000=1 ;;
-    esac
-done
+if [ "${AUTO_PATCH_NIC:-1}" = "1" ]; then
+    is_intel_e1000=0
+    for dev_dir in /sys/class/net/e*/device; do
+        [ -r "$dev_dir/vendor" ] && [ -r "$dev_dir/device" ] || continue
+        v="$(cat "$dev_dir/vendor" 2>/dev/null || true)"
+        d="$(cat "$dev_dir/device" 2>/dev/null || true)"
+        case "$v:$d" in
+            *8086*:*100e*|*8086*:*100E*) is_intel_e1000=1 ;;
+        esac
+    done
 
-if [ "$is_intel_e1000" -eq 1 ]; then
-    log "Terdeteksi NIC Intel e1000 (0x8086:0x100e). Menerapkan auto-patch ke reinstall.sh..."
-    if grep -q 'chmod a+x \$initrd_dir/trans.sh' /root/reinstall.sh; then
-        sed -i '/chmod a+x \$initrd_dir\/trans.sh/a\    sed -i "s/^[[:space:]]*add_driver_intel_nic$/            : # skip add_driver_intel_nic (auto-patched by linud)/" "\$initrd_dir/trans.sh"' /root/reinstall.sh
-        if grep -q 'auto-patched by linud' /root/reinstall.sh; then
-            log "Auto-patch Intel NIC berhasil diterapkan."
-        else
-            log "WARN: Auto-patch Intel NIC tidak terverifikasi; tetap melanjutkan."
+    if [ "$is_intel_e1000" -eq 1 ]; then
+        log "Terdeteksi NIC Intel e1000 (0x8086:0x100e). Menerapkan auto-patch ke reinstall.sh..."
+        if grep -q 'chmod a+x \$initrd_dir/trans.sh' /root/reinstall.sh; then
+            sed -i '/chmod a+x \$initrd_dir\/trans.sh/a\    sed -i "s/^[[:space:]]*add_driver_intel_nic$/            : # skip add_driver_intel_nic (auto-patched by linud)/" "\$initrd_dir/trans.sh"' /root/reinstall.sh
+            if grep -q 'auto-patched by linud' /root/reinstall.sh; then
+                log "Auto-patch Intel NIC berhasil diterapkan."
+            else
+                log "WARN: Auto-patch Intel NIC tidak terverifikasi; tetap melanjutkan."
+            fi
         fi
     fi
 fi
 
-reinstall_args=(
-    windows
-    --image-name "$WIN_IMAGE"
-    --lang "$WIN_LANG"
-    --username "$WIN_USER"
-    --password "$WIN_PASS"
-    --rdp-port "$RDP_PORT"
-    --ssh-port "$SSH_PORT"
-)
-if [ "${ALLOW_PING:-1}" = "1" ]; then
-    reinstall_args+=(--allow-ping)
-fi
+reinstall_args=()
+case "${REINSTALL_MODE:-windows}" in
+    windows)
+        reinstall_args=(
+            windows
+            --image-name "$WIN_IMAGE"
+            --lang "$WIN_LANG"
+            --username "$OS_USER"
+            --password "$OS_PASS"
+            --rdp-port "$RDP_PORT"
+            --ssh-port "$SSH_PORT"
+        )
+        [ "${ALLOW_PING:-1}" = "1" ] && reinstall_args+=(--allow-ping)
+        log "Menjalankan reinstall.sh mode=windows ('$WIN_IMAGE', lang=$WIN_LANG, rdp=$RDP_PORT)..."
+        ;;
+    windows-iso)
+        reinstall_args=(
+            windows
+            --iso "$CUSTOM_ISO_URL"
+            --image-name "$WIN_IMAGE"
+            --username "$OS_USER"
+            --password "$OS_PASS"
+            --rdp-port "$RDP_PORT"
+            --ssh-port "$SSH_PORT"
+        )
+        [ "${ALLOW_PING:-1}" = "1" ] && reinstall_args+=(--allow-ping)
+        log "Menjalankan reinstall.sh mode=windows-iso ('$WIN_IMAGE', iso=$CUSTOM_ISO_URL, rdp=$RDP_PORT)..."
+        ;;
+    linux)
+        reinstall_args=("$LINUX_DISTRO")
+        [ -n "${LINUX_VERSION:-}" ] && reinstall_args+=("$LINUX_VERSION")
+        if [ -n "${LINUX_EXTRA_FLAG:-}" ] && [ "${LINUX_EXTRA_FLAG}" != "none" ]; then
+            reinstall_args+=("$LINUX_EXTRA_FLAG")
+        fi
+        reinstall_args+=(--username "$OS_USER" --ssh-port "$SSH_PORT")
+        [ -n "${OS_PASS:-}" ] && reinstall_args+=(--password "$OS_PASS")
+        [ -n "${SSH_KEY:-}" ] && reinstall_args+=(--ssh-key "$SSH_KEY")
+        log "Menjalankan reinstall.sh mode=linux ('$LINUX_DISTRO ${LINUX_VERSION:-latest}', ssh=$SSH_PORT)..."
+        ;;
+    dd)
+        reinstall_args=(dd --img "$DD_IMG_URL")
+        [ -n "${OS_PASS:-}" ] && reinstall_args+=(--password "$OS_PASS")
+        [ -n "${RDP_PORT:-}" ] && reinstall_args+=(--rdp-port "$RDP_PORT")
+        [ "${ALLOW_PING:-1}" = "1" ] && reinstall_args+=(--allow-ping)
+        log "Menjalankan reinstall.sh mode=dd (img=$DD_IMG_URL)..."
+        ;;
+    *)
+        log "ERROR: REINSTALL_MODE '${REINSTALL_MODE:-}' tidak dikenali."
+        disable_self
+        exit 1
+        ;;
+esac
 
-log "Menjalankan reinstall.sh untuk '$WIN_IMAGE' ($WIN_LANG, RDP=$RDP_PORT)..."
 if bash /root/reinstall.sh "${reinstall_args[@]}"; then
-    log "reinstall.sh selesai tanpa error. Membersihkan kredensial sementara & reboot ke Alpine..."
+    log "reinstall.sh selesai tanpa error. Membersihkan kredensial sementara..."
     rm -f "$ENV_FILE"
     disable_self
     sync
-    reboot
+    if [ "${AUTO_REBOOT:-1}" = "1" ]; then
+        log "AUTO_REBOOT=1 -> Reboot ke Alpine Installer sekarang..."
+        reboot
+    else
+        log "AUTO_REBOOT=0 -> Persiapan selesai; menunggu reboot manual."
+    fi
 else
     log "ERROR: reinstall.sh gagal. Menonaktifkan service agar tidak boot-loop; cek $LOG_FILE."
     disable_self

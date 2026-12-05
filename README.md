@@ -55,9 +55,9 @@ Jika Anda memiliki **Linode Personal Access Token** (scope **Linodes: Read/Write
 
 > **Keamanan Kredensial:** `LINODE_TOKEN` **tidak pernah** dikirim ke VPS atau disimpan di UDF; token tetap berada di PC lokal Anda. Disk A dihapus segera setelah Stage 1 selesai, dan file `/root/.linud-stage2.env` di Disk B dihapus sebelum reboot ke Alpine.
 
-### Contoh Penggunaan `linud-api.sh`
+### Contoh Penggunaan `linud-api.sh` (Linux/macOS/Git Bash) & `linud-api.ps1` (Windows PowerShell)
 
-**Prasyarat di komputer lokal:** `bash`, `curl`, `ssh`, serta `jq` atau `python3`/`python`.
+**Prasyarat di komputer lokal:** `bash` (Git Bash di Windows), `curl`, `ssh`, serta `jq` atau `python3`/`python`.
 
 ```bash
 export LINODE_TOKEN="isi_token_api_linode_anda"
@@ -65,21 +65,57 @@ export LINODE_TOKEN="isi_token_api_linode_anda"
 # 1. Lihat daftar VPS & Linode ID
 bash scripts/linud-api.sh list
 
-# 2. Simulasi aman (--dry-run) untuk melihat seluruh alur API + StackScript
-bash scripts/linud-api.sh deploy --id 12345678 --image "Windows 11 Pro" --dry-run
-
-# 3. [Zero-LISH] Deploy Windows ke VPS yang sudah ada (tanpa Weblish/Rescue)
-bash scripts/linud-api.sh deploy --id 12345678 --image "Windows 11 Pro" --rdp-port 3389
-
-# 4. [Zero-LISH] Buat VPS Linode baru + langsung install Windows dalam 1 perintah
-bash scripts/linud-api.sh create --region ap-south --type g6-standard-2 --label win11 --image "Windows 11 Pro"
-
-# 5. Sinkronisasi StackScript saja, atau jalankan menu interaktif:
+# 2. Sinkronkan StackScript (termasuk seluruh form UDF reinstall.sh) ke Cloud Manager Anda
 bash scripts/linud-api.sh stackscript-sync
+
+# 3. Simulasi aman (--dry-run) sebelum eksekusi nyata
+bash scripts/linud-api.sh deploy --id 12345678 --mode windows --image "Windows 11 Pro" --dry-run
+
+# 4. [Zero-LISH] Deploy Windows (atau Windows Custom ISO / Linux / DD) ke VPS yang ada
+bash scripts/linud-api.sh deploy --id 12345678 --mode windows --image "Windows 11 Enterprise LTSC 2024" --rdp-port 3389
+bash scripts/linud-api.sh deploy --id 12345678 --mode windows-iso --custom-iso "https://example.com/win11.iso" --image "Windows 11 Pro"
+bash scripts/linud-api.sh deploy --id 12345678 --mode linux --distro ubuntu --distro-ver 24.04
+bash scripts/linud-api.sh deploy --id 12345678 --mode dd --dd-img "https://example.com/disk.raw.gz"
+
+# 5. [Zero-LISH] Buat VPS Linode baru + langsung install Windows dalam 1 perintah
+bash scripts/linud-api.sh create --region ap-south --type g6-standard-2 --label win11 --mode windows --image "Windows 11 Pro"
+
+# 6. Menu interaktif (Launch Wizard lengkap):
 bash scripts/linud-api.sh
 ```
 
-*(Mode cadangan Rescue Mode tetap tersedia melalui subcommand `prepare-linode`, `boot-direct`, `watch-boot`, dan `auto-install`.)*
+**Di Windows PowerShell**, cukup gunakan launcher [`linud-api.ps1`](linud-api.ps1) (otomatis mendeteksi Git Bash):
+
+```powershell
+$env:LINODE_TOKEN = "isi_token_api_linode_anda"
+.\linud-api.ps1 stackscript-sync
+.\linud-api.ps1 deploy --id 12345678 --mode windows --image "Windows 11 Pro" --dry-run
+.\linud-api.ps1
+```
+
+### Daftar Opsi UDF StackScript (`scripts/stackscript-bootstrap.sh`)
+
+Seluruh opsi konfigurasi `bin456789/reinstall` sudah tersedia sebagai form UDF saat Anda membuka StackScript di **Linode Cloud Manager** maupun dikirim otomatis melalui `linud-api.sh`:
+
+| Nama UDF | Default | Keterangan |
+| :--- | :--- | :--- |
+| `reinstall_mode` | `windows` | Dropdown: `windows`, `windows-iso`, `linux`, `dd` |
+| `win_image` | `Windows 11 Pro` | Dropdown preset Windows 11/10/LTSC/Server 2016–2025 |
+| `custom_win_image` | *(kosong)* | Override nama edisi Windows manual (jika tidak ada di preset) |
+| `win_lang` | `en-us` | Dropdown bahasa (`en-us`, `en-gb`, `ja-jp`, `zh-cn`, dll.) |
+| `os_user` / `os_pass` | `administrator` / *(wajib)* | Username & password OS target (sekaligus SSH sementara Alpine) |
+| `rdp_port` / `ssh_port` | `3389` / `22` | Port RDP Windows & port SSH / Alpine SSH |
+| `allow_ping` | `1` | Izinkan ICMP Ping di Windows Firewall (`1` / `0`) |
+| `custom_iso_url` | *(kosong)* | Link `.iso` / magnet untuk mode `windows-iso` |
+| `linux_distro` / `linux_version` / `linux_extra_flag` | `debian` / `12` / `none` | Distro, versi, dan flag (`none` / `--minimal`) untuk mode `linux` |
+| `dd_img_url` | *(kosong)* | Link image RAW/VHD/`.gz`/`.xz`/`.zst` untuk mode `dd` |
+| `ssh_key` | *(kosong)* | SSH Public Key opsional (mode `linux` & akses darurat Debian Stage 2) |
+| `auto_patch_nic` / `auto_reboot` | `1` / `1` | Auto-patch Intel NIC `e1000` & auto-reboot ke Alpine Installer |
+| `root_pass` / `debian_mirror` | *(auto)* / `deb.debian.org` | Password root sementara bootstrap & mirror APT Debian |
+
+> **Catatan Launch Langsung dari Cloud Manager UI:** Jika StackScript di-launch langsung dari tombol *Create Linode* di browser (single-disk `ext4` tanpa Disk B `raw`), StackScript akan otomatis mendeteksi mode single-disk secara aman (tidak error), menyimpan seluruh konfigurasi UDF ke `/root/.linud-reinstall.conf`, memasang `/usr/local/bin/linud`, dan menampilkan panduan lanjutan.
+
+*(Mode kontrol granular & Rescue Mode juga tersedia melalui subcommand: `disks-reset-raw` [hapus disk lama + buat disk `raw` 100%], `config-direct` [Full Virtualization + `Direct Disk` + `/dev/sda` + semua Helpers OFF], `rescue` [boot Finnix pada disk `raw` di `/dev/sda`], `prepare-linode` [gabungan ketiganya], `boot-direct`, `watch-boot`, dan `auto-install`.)*
 
 ---
 
@@ -386,7 +422,8 @@ lalu otomatis me-reboot VPS untuk masuk ke **Windows Setup**.
 | `README.md` | Referensi utama | Panduan lengkap step-by-step dari panel Linode hingga RDP |
 | [`linud.sh`](linud.sh) | **Semua tahap** (Rescue Mode, Linux Normal, Alpine Installer) | CLI menu interaktif all-in-one (otomatisasi Rescue Mode, pilihan lengkap Windows & Linux, fix Intel NIC) |
 | [`scripts/linud-api.sh`](scripts/linud-api.sh) | **Komputer Lokal** (Bash + `curl` + `jq`/`python`) | Orchestrator StackScript + Linode API v4 (`deploy` Zero-LISH, `create`, `stackscript-sync`, `watch-boot`, & fallback Rescue) |
-| [`scripts/stackscript-bootstrap.sh`](scripts/stackscript-bootstrap.sh) | **Linode StackScript** (Disk A sementara Debian 12) | Stage 1 otomatis: partisi MBR + Debian + GRUB di Disk B + tanam `linud-stage2.service` (auto-patch Intel NIC) |
+| [`linud-api.ps1`](linud-api.ps1) | **Windows PowerShell** | Launcher tipis untuk menjalankan `scripts/linud-api.sh` lewat Git Bash secara otomatis |
+| [`scripts/stackscript-bootstrap.sh`](scripts/stackscript-bootstrap.sh) | **Linode StackScript** (Disk A sementara Debian 12) | Stage 1 otomatis: 19 opsi UDF `reinstall.sh` (Windows/Custom ISO/Linux/DD), MBR + Debian + GRUB di Disk B + `linud-stage2.service` |
 | [`scripts/rescue-prepare-debian.sh`](scripts/rescue-prepare-debian.sh) | **Linode Rescue Mode** (Finnix) | Membuat partisi MBR `/dev/sdc1`, install Debian 12 minimal + GRUB MBR |
 | [`scripts/install-windows.sh`](scripts/install-windows.sh) | **VPS Debian Biasa** (`Direct Disk`) | Download & auto-patch `reinstall.sh` (Intel NIC `e1000`) lalu menyiapkan instalasi Windows |
 | [`scripts/fix-intel-nic-and-retry.sh`](scripts/fix-intel-nic-and-retry.sh) | **Alpine Installer** (saat error `add_driver_intel_nic`) | Skip `add_driver_intel_nic` di `/trans.sh` dan jalankan ulang `sudo -n /trans.sh` |
