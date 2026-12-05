@@ -99,6 +99,7 @@ Seluruh opsi konfigurasi `bin456789/reinstall` sudah tersedia sebagai form UDF s
 
 | Nama UDF | Default | Keterangan |
 | :--- | :--- | :--- |
+| `api_token` | *(kosong / opsional)* | Personal Access Token Linode (opsional: auto-config `Direct Disk` + reboot pada mode Dual-Disk; tidak pernah disimpan ke file disk) |
 | `reinstall_mode` | `windows` | Dropdown: `windows`, `windows-iso`, `linux`, `dd` |
 | `win_image` | `Windows 11 Pro` | Dropdown preset Windows 11/10/LTSC/Server 2016–2025 |
 | `custom_win_image` | *(kosong)* | Override nama edisi Windows manual (jika tidak ada di preset) |
@@ -423,7 +424,7 @@ lalu otomatis me-reboot VPS untuk masuk ke **Windows Setup**.
 | [`linud.sh`](linud.sh) | **Semua tahap** (Rescue Mode, Linux Normal, Alpine Installer) | CLI menu interaktif all-in-one (otomatisasi Rescue Mode, pilihan lengkap Windows & Linux, fix Intel NIC) |
 | [`scripts/linud-api.sh`](scripts/linud-api.sh) | **Komputer Lokal** (Bash + `curl` + `jq`/`python`) | Orchestrator StackScript + Linode API v4 (`deploy` Zero-LISH, `create`, `stackscript-sync`, `watch-boot`, & fallback Rescue) |
 | [`linud-api.ps1`](linud-api.ps1) | **Windows PowerShell** | Launcher tipis untuk menjalankan `scripts/linud-api.sh` lewat Git Bash secara otomatis |
-| [`scripts/stackscript-bootstrap.sh`](scripts/stackscript-bootstrap.sh) | **Linode StackScript** (Disk A sementara Debian 12) | Stage 1 otomatis: 19 opsi UDF `reinstall.sh` (Windows/Custom ISO/Linux/DD), MBR + Debian + GRUB di Disk B + `linud-stage2.service` |
+| [`scripts/stackscript-bootstrap.sh`](scripts/stackscript-bootstrap.sh) | **Linode StackScript** (`Debian 12` / `Ubuntu 24.04 LTS`) | Stage 1 otomatis (pure ASCII): 20 opsi UDF (`api_token` + seluruh opsi `reinstall.sh`), MBR + Debian + GRUB di Disk B + `linud-stage2.service` |
 | [`scripts/rescue-prepare-debian.sh`](scripts/rescue-prepare-debian.sh) | **Linode Rescue Mode** (Finnix) | Membuat partisi MBR `/dev/sdc1`, install Debian 12 minimal + GRUB MBR |
 | [`scripts/install-windows.sh`](scripts/install-windows.sh) | **VPS Debian Biasa** (`Direct Disk`) | Download & auto-patch `reinstall.sh` (Intel NIC `e1000`) lalu menyiapkan instalasi Windows |
 | [`scripts/fix-intel-nic-and-retry.sh`](scripts/fix-intel-nic-and-retry.sh) | **Alpine Installer** (saat error `add_driver_intel_nic`) | Skip `add_driver_intel_nic` di `/trans.sh` dan jalankan ulang `sudo -n /trans.sh` |

@@ -1,4 +1,5 @@
 #!/bin/bash
+# <UDF name="api_token" label="Linode API Token (Personal Access Token, optional)" default="" example="Optional: configure Direct Disk via API" />
 # <UDF name="reinstall_mode" label="OS Install Mode" oneOf="windows,windows-iso,linux,dd" default="windows" />
 # <UDF name="win_image" label="Windows Edition (Preset)" oneOf="Windows 11 Pro,Windows 11 Enterprise LTSC 2024,Windows 11 IoT Enterprise LTSC 2024,Windows 10 Pro,Windows 10 Enterprise LTSC 2021,Windows 10 IoT Enterprise LTSC 2021,Windows Server 2025 ServerStandard,Windows Server 2025 ServerDatacenter,Windows Server 2022 ServerStandard,Windows Server 2022 ServerDatacenter,Windows Server 2019 ServerStandard,Windows Server 2016 ServerStandard" default="Windows 11 Pro" />
 # <UDF name="custom_win_image" label="Custom Windows Edition Name (Overrides Preset if filled)" default="" example="Windows 11 Pro for Workstations" />
@@ -21,10 +22,10 @@
 
 # Linud Zero-LISH Dual-Disk Bootstrap StackScript (Stage 1)
 # Mendukung seluruh mode bin456789/reinstall (windows, windows-iso, linux, dd) via UDF:
-#   - Mode A (Dual-Disk via linud-api.sh deploy/create — /dev/sdb raw terdeteksi):
+#   - Mode A (Dual-Disk via linud-api.sh deploy/create - /dev/sdb raw terdeteksi):
 #     1. Partisi MBR + Debian 12 minimal + GRUB MBR di Disk B (/dev/sdb)
 #     2. Tanam systemd oneshot 'linud-stage2.service' berisi seluruh konfigurasi UDF reinstall.sh
-#     3. Verifikasi GRUB_MBR_OK -> unmount bersih -> poweroff (sinyal selesai ke linud-api.sh)
+#     3. Verifikasi GRUB_MBR_OK -> unmount bersih -> poweroff (atau auto-config Direct Disk + reboot jika api_token diisi)
 #   - Mode B (Single-Disk launch langsung dari Linode Cloud Manager UI):
 #     Menyimpan konfigurasi UDF ke /root/.linud-reinstall.conf + pasang /usr/local/bin/linud
 #     tanpa crash, disertai instruksi lanjutan.
@@ -42,6 +43,7 @@ LINUD_REPO_RAW="https://raw.githubusercontent.com/dalifajr/Linud/main"
 TARGET_DISK="${TARGET_DISK:-/dev/sdb}"
 
 # Nilai UDF (Linode mengekspor nama UDF dalam HURUF BESAR)
+API_TOKEN="${API_TOKEN:-${LINODE_API_TOKEN:-}}"
 REINSTALL_MODE="${REINSTALL_MODE:-windows}"
 WIN_IMAGE="${WIN_IMAGE:-Windows 11 Pro}"
 CUSTOM_WIN_IMAGE="${CUSTOM_WIN_IMAGE:-}"
@@ -66,6 +68,128 @@ FINAL_WIN_IMAGE="${CUSTOM_WIN_IMAGE:-$WIN_IMAGE}"
 
 log() {
     printf "[%s] %s\n" "$(date -u '+%Y-%m-%d %H:%M:%S UTC')" "$1"
+}
+
+detect_self_linode_id() {
+    # Prioritas 1: variabel bawaan Linode StackScript ($LINODE_ID)
+    if [ -n "${LINODE_ID:-}" ]; then
+        printf "%s\n" "$LINODE_ID"
+        return 0
+    fi
+    [ -n "${API_TOKEN:-}" ] || return 1
+    command -v curl >/dev/null 2>&1 || return 1
+    command -v python3 >/dev/null 2>&1 || return 1
+    local my_ips
+    my_ips="$(ip -4 -o addr show scope global 2>/dev/null | awk '{print $4}' | cut -d/ -f1 | tr '\n' ' ')"
+    [ -n "$my_ips" ] || return 1
+    local resp
+    resp="$(curl -fsS -H "Authorization: Bearer ${API_TOKEN}" "https://api.linode.com/v4/linode/instances?page_size=500" 2>/dev/null || true)"
+    [ -n "$resp" ] || return 1
+    printf "%s" "$resp" | MY_IPS="$my_ips" python3 -c '
+import json, os, sys
+ips = set(os.environ.get("MY_IPS", "").split())
+try:
+    d = json.load(sys.stdin)
+    for item in d.get("data", []):
+        if any(ip in ips for ip in (item.get("ipv4") or [])):
+            print(item["id"])
+            break
+except Exception:
+    pass
+' 2>/dev/null || true
+}
+
+configure_direct_disk_and_reboot_via_api() {
+    local lid="$1"
+    [ -n "$lid" ] && [ -n "${API_TOKEN:-}" ] || return 1
+    command -v python3 >/dev/null 2>&1 || return 1
+
+    local disks_json raw_disk_id
+    disks_json="$(curl -fsS -H "Authorization: Bearer ${API_TOKEN}" "https://api.linode.com/v4/linode/instances/${lid}/disks" 2>/dev/null || true)"
+    raw_disk_id="$(printf "%s" "$disks_json" | python3 -c '
+import json, sys
+try:
+    d = json.load(sys.stdin)
+    for item in d.get("data", []):
+        if item.get("filesystem") == "raw" and "id" in item:
+            print(item["id"])
+            break
+except Exception:
+    pass
+' 2>/dev/null || true)"
+    [ -n "$raw_disk_id" ] || { log "WARN: Disk RAW tidak ditemukan via API untuk instance #$lid."; return 1; }
+
+    local cfgs_json primary_cfg_id
+    cfgs_json="$(curl -fsS -H "Authorization: Bearer ${API_TOKEN}" "https://api.linode.com/v4/linode/instances/${lid}/configs" 2>/dev/null || true)"
+    primary_cfg_id="$(printf "%s" "$cfgs_json" | python3 -c '
+import json, sys
+try:
+    d = json.load(sys.stdin)
+    cfgs = d.get("data", [])
+    direct = [c["id"] for c in cfgs if c.get("kernel") == "linode/direct-disk"]
+    chosen = direct[0] if direct else (cfgs[0]["id"] if cfgs else None)
+    if chosen is not None:
+        print(chosen)
+except Exception:
+    pass
+' 2>/dev/null || true)"
+
+    local cfg_payload
+    cfg_payload="$(RAW_DISK_ID="$raw_disk_id" python3 -c '
+import json, os
+print(json.dumps({
+    "label": "Direct Disk (Windows)",
+    "kernel": "linode/direct-disk",
+    "virt_mode": "fullvirt",
+    "run_level": "default",
+    "memory_limit": 0,
+    "initrd": None,
+    "root_device": "/dev/sda",
+    "helpers": {
+        "updatedb_disabled": False,
+        "distro": False,
+        "modules_dep": False,
+        "network": False,
+        "devtmpfs_automount": False
+    },
+    "devices": {
+        "sda": {"disk_id": int(os.environ["RAW_DISK_ID"])},
+        "sdb": None,
+        "sdc": None,
+        "sdd": None
+    }
+}))
+')"
+
+    local final_cfg_id=""
+    if [ -n "$primary_cfg_id" ]; then
+        curl -fsS -X PUT \
+            -H "Authorization: Bearer ${API_TOKEN}" \
+            -H "Content-Type: application/json" \
+            -d "$cfg_payload" \
+            "https://api.linode.com/v4/linode/instances/${lid}/configs/${primary_cfg_id}" >/dev/null || return 1
+        final_cfg_id="$primary_cfg_id"
+    else
+        local cfg_resp
+        cfg_resp="$(curl -fsS -X POST \
+            -H "Authorization: Bearer ${API_TOKEN}" \
+            -H "Content-Type: application/json" \
+            -d "$cfg_payload" \
+            "https://api.linode.com/v4/linode/instances/${lid}/configs" || true)"
+        final_cfg_id="$(printf "%s" "$cfg_resp" | python3 -c 'import json,sys; d=json.load(sys.stdin); print(d.get("id",""))' 2>/dev/null || true)"
+    fi
+    [ -n "$final_cfg_id" ] || return 1
+
+    log "Configuration Profile #$final_cfg_id (Direct Disk, Full Virtualization, Helpers OFF) berhasil diatur via API."
+    local reboot_payload
+    reboot_payload="$(CFG_ID="$final_cfg_id" python3 -c 'import json,os; print(json.dumps({"config_id": int(os.environ["CFG_ID"])}))')"
+    curl -fsS -X POST \
+        -H "Authorization: Bearer ${API_TOKEN}" \
+        -H "Content-Type: application/json" \
+        -d "$reboot_payload" \
+        "https://api.linode.com/v4/linode/instances/${lid}/reboot" >/dev/null || return 1
+    log "Perintah reboot ke Direct Disk (#$final_cfg_id) dikirim ke Linode API."
+    return 0
 }
 
 cleanup_mounts() {
@@ -160,16 +284,25 @@ if [ ! -b "$TARGET_DISK" ] || [ "$TARGET_DISK_NAME" = "$ROOT_DISK_NAME" ]; then
         cp -f /root/linud.sh /usr/local/bin/linud
         chmod +x /usr/local/bin/linud
     fi
-    cat > /etc/motd <<'MOTD'
+    SELF_ID_HINT="<LINODE_ID>"
+    DETECTED_ID="$(detect_self_linode_id || true)"
+    if [ -n "$DETECTED_ID" ]; then
+        SELF_ID_HINT="$DETECTED_ID"
+        log "INFO: Linode Instance ID terdeteksi otomatis: #$DETECTED_ID"
+    elif [ -n "${API_TOKEN:-}" ]; then
+        log "WARN: API_TOKEN diberikan, tetapi gagal mencocokkan Linode ID lewat API."
+    fi
+    cat > /etc/motd <<MOTD
 ========================================================================
- LINUD STACKSCRIPT — MODE SINGLE-DISK (CLOUD MANAGER UI LAUNCH)
+ LINUD STACKSCRIPT - MODE SINGLE-DISK (CLOUD MANAGER UI LAUNCH)
 ========================================================================
  Seluruh konfigurasi reinstall.sh dari UDF sudah tersimpan di:
-   /root/.linud-reinstall.conf
+   /root/.linud-reinstall.conf (API_TOKEN tidak disimpan di disk)
 
  Karena instance dibuat lewat UI Cloud Manager (single ext4 disk tanpa
  Disk B raw), jalankan dari PC lokal Anda untuk otomatisasi penuh 100%:
-   bash scripts/linud-api.sh deploy --id <LINODE_ID>
+   bash scripts/linud-api.sh deploy --id $SELF_ID_HINT
+   (atau di Windows PowerShell: .\linud-api.ps1 deploy --id $SELF_ID_HINT)
 
  Atau gunakan Rescue Mode + perintah 'linud' sesuai README.md.
  Log lengkap: /var/log/linud-bootstrap.log
@@ -296,6 +429,128 @@ exec > >(tee -a "$LOG_FILE") 2>&1
 
 log() {
     printf "[%s] %s\n" "$(date -u '+%Y-%m-%d %H:%M:%S UTC')" "$1"
+}
+
+detect_self_linode_id() {
+    # Prioritas 1: variabel bawaan Linode StackScript ($LINODE_ID)
+    if [ -n "${LINODE_ID:-}" ]; then
+        printf "%s\n" "$LINODE_ID"
+        return 0
+    fi
+    [ -n "${API_TOKEN:-}" ] || return 1
+    command -v curl >/dev/null 2>&1 || return 1
+    command -v python3 >/dev/null 2>&1 || return 1
+    local my_ips
+    my_ips="$(ip -4 -o addr show scope global 2>/dev/null | awk '{print $4}' | cut -d/ -f1 | tr '\n' ' ')"
+    [ -n "$my_ips" ] || return 1
+    local resp
+    resp="$(curl -fsS -H "Authorization: Bearer ${API_TOKEN}" "https://api.linode.com/v4/linode/instances?page_size=500" 2>/dev/null || true)"
+    [ -n "$resp" ] || return 1
+    printf "%s" "$resp" | MY_IPS="$my_ips" python3 -c '
+import json, os, sys
+ips = set(os.environ.get("MY_IPS", "").split())
+try:
+    d = json.load(sys.stdin)
+    for item in d.get("data", []):
+        if any(ip in ips for ip in (item.get("ipv4") or [])):
+            print(item["id"])
+            break
+except Exception:
+    pass
+' 2>/dev/null || true
+}
+
+configure_direct_disk_and_reboot_via_api() {
+    local lid="$1"
+    [ -n "$lid" ] && [ -n "${API_TOKEN:-}" ] || return 1
+    command -v python3 >/dev/null 2>&1 || return 1
+
+    local disks_json raw_disk_id
+    disks_json="$(curl -fsS -H "Authorization: Bearer ${API_TOKEN}" "https://api.linode.com/v4/linode/instances/${lid}/disks" 2>/dev/null || true)"
+    raw_disk_id="$(printf "%s" "$disks_json" | python3 -c '
+import json, sys
+try:
+    d = json.load(sys.stdin)
+    for item in d.get("data", []):
+        if item.get("filesystem") == "raw" and "id" in item:
+            print(item["id"])
+            break
+except Exception:
+    pass
+' 2>/dev/null || true)"
+    [ -n "$raw_disk_id" ] || { log "WARN: Disk RAW tidak ditemukan via API untuk instance #$lid."; return 1; }
+
+    local cfgs_json primary_cfg_id
+    cfgs_json="$(curl -fsS -H "Authorization: Bearer ${API_TOKEN}" "https://api.linode.com/v4/linode/instances/${lid}/configs" 2>/dev/null || true)"
+    primary_cfg_id="$(printf "%s" "$cfgs_json" | python3 -c '
+import json, sys
+try:
+    d = json.load(sys.stdin)
+    cfgs = d.get("data", [])
+    direct = [c["id"] for c in cfgs if c.get("kernel") == "linode/direct-disk"]
+    chosen = direct[0] if direct else (cfgs[0]["id"] if cfgs else None)
+    if chosen is not None:
+        print(chosen)
+except Exception:
+    pass
+' 2>/dev/null || true)"
+
+    local cfg_payload
+    cfg_payload="$(RAW_DISK_ID="$raw_disk_id" python3 -c '
+import json, os
+print(json.dumps({
+    "label": "Direct Disk (Windows)",
+    "kernel": "linode/direct-disk",
+    "virt_mode": "fullvirt",
+    "run_level": "default",
+    "memory_limit": 0,
+    "initrd": None,
+    "root_device": "/dev/sda",
+    "helpers": {
+        "updatedb_disabled": False,
+        "distro": False,
+        "modules_dep": False,
+        "network": False,
+        "devtmpfs_automount": False
+    },
+    "devices": {
+        "sda": {"disk_id": int(os.environ["RAW_DISK_ID"])},
+        "sdb": None,
+        "sdc": None,
+        "sdd": None
+    }
+}))
+')"
+
+    local final_cfg_id=""
+    if [ -n "$primary_cfg_id" ]; then
+        curl -fsS -X PUT \
+            -H "Authorization: Bearer ${API_TOKEN}" \
+            -H "Content-Type: application/json" \
+            -d "$cfg_payload" \
+            "https://api.linode.com/v4/linode/instances/${lid}/configs/${primary_cfg_id}" >/dev/null || return 1
+        final_cfg_id="$primary_cfg_id"
+    else
+        local cfg_resp
+        cfg_resp="$(curl -fsS -X POST \
+            -H "Authorization: Bearer ${API_TOKEN}" \
+            -H "Content-Type: application/json" \
+            -d "$cfg_payload" \
+            "https://api.linode.com/v4/linode/instances/${lid}/configs" || true)"
+        final_cfg_id="$(printf "%s" "$cfg_resp" | python3 -c 'import json,sys; d=json.load(sys.stdin); print(d.get("id",""))' 2>/dev/null || true)"
+    fi
+    [ -n "$final_cfg_id" ] || return 1
+
+    log "Configuration Profile #$final_cfg_id (Direct Disk, Full Virtualization, Helpers OFF) berhasil diatur via API."
+    local reboot_payload
+    reboot_payload="$(CFG_ID="$final_cfg_id" python3 -c 'import json,os; print(json.dumps({"config_id": int(os.environ["CFG_ID"])}))')"
+    curl -fsS -X POST \
+        -H "Authorization: Bearer ${API_TOKEN}" \
+        -H "Content-Type: application/json" \
+        -d "$reboot_payload" \
+        "https://api.linode.com/v4/linode/instances/${lid}/reboot" >/dev/null || return 1
+    log "Perintah reboot ke Direct Disk (#$final_cfg_id) dikirim ke Linode API."
+    return 0
 }
 
 disable_self() {
@@ -459,6 +714,19 @@ log "GRUB_MBR_OK terverifikasi pada $TARGET_DISK."
 cleanup_mounts
 trap - EXIT INT TERM
 sync
+
+if [ -n "${API_TOKEN:-}" ]; then
+    SELF_LID="$(detect_self_linode_id || true)"
+    if [ -n "$SELF_LID" ]; then
+        log "=== STAGE 1 SELESAI. MENGATUR DIRECT DISK & REBOOT VIA LINODE API (#$SELF_LID) ==="
+        if configure_direct_disk_and_reboot_via_api "$SELF_LID"; then
+            exit 0
+        fi
+        log "WARN: Gagal reboot via API; fallback ke poweroff untuk handoff manual/linud-api.sh."
+    else
+        log "WARN: Gagal mendeteksi Linode ID via API_TOKEN; fallback ke poweroff."
+    fi
+fi
 
 log "=== STAGE 1 SELESAI DENGAN SUKSES. MEMATIKAN INSTANCE (POWEROFF) UNTUK HANDOFF KE LINUD-API ==="
 poweroff

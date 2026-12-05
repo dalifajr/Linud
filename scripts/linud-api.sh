@@ -578,16 +578,19 @@ json_build_stackscript_payload() {
             --arg desc "$desc" \
             --arg image "$image" \
             --arg rev "$rev_note" \
-            '{label: $label, description: $desc, images: [$image], is_public: false, rev_note: $rev, script: .}' \
+            '{label: $label, description: $desc, images: ([$image, "linode/ubuntu24.04"] | unique), is_public: false, rev_note: $rev, script: .}' \
             < "$script_file"
     else
         "$PY_BIN" -c '
 import json, sys
 script_content = sys.stdin.read()
+imgs = [sys.argv[3]]
+if "linode/ubuntu24.04" not in imgs:
+    imgs.append("linode/ubuntu24.04")
 payload = {
     "label": sys.argv[1],
     "description": sys.argv[2],
-    "images": [sys.argv[3]],
+    "images": imgs,
     "is_public": False,
     "rev_note": sys.argv[4],
     "script": script_content,
@@ -649,6 +652,7 @@ json_build_bootstrap_disk_payload() {
             root_pass: $root_pass,
             stackscript_id: $ss_id,
             stackscript_data: {
+                api_token: "",
                 reinstall_mode: $reinstall_mode,
                 win_image: $win_image,
                 custom_win_image: $custom_win_image,
@@ -704,6 +708,7 @@ print(json.dumps({
     "root_pass": e["UDF_ROOT_PASS"],
     "stackscript_id": int(e["UDF_SS_ID"]),
     "stackscript_data": {
+        "api_token": "",
         "reinstall_mode": e["UDF_REINSTALL_MODE"],
         "win_image": e["UDF_WIN_IMAGE"],
         "custom_win_image": e["UDF_CUSTOM_WIN_IMAGE"],
@@ -903,7 +908,8 @@ redact_payload_for_display() {
             | if has("script") then .script = "<stackscript-bootstrap.sh: " + ((.script | length) | tostring) + " bytes>" else . end
             | if (.stackscript_data? | type) == "object" then
                 .stackscript_data |= (
-                    (if has("os_pass") then .os_pass = "***" else . end)
+                    (if has("api_token") and (.api_token != "") then .api_token = "***" else . end)
+                    | (if has("os_pass") then .os_pass = "***" else . end)
                     | (if has("win_pass") then .win_pass = "***" else . end)
                     | (if has("root_pass") then .root_pass = "***" else . end)
                 )
@@ -921,6 +927,8 @@ try:
         d["script"] = "<stackscript-bootstrap.sh: " + str(slen) + " bytes>"
     sd = d.get("stackscript_data")
     if isinstance(sd, dict):
+        if sd.get("api_token"):
+            sd["api_token"] = "***"
         if "os_pass" in sd:
             sd["os_pass"] = "***"
         if "win_pass" in sd:
