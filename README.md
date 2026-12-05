@@ -9,6 +9,7 @@ Dokumentasi lengkap langkah demi langkah untuk menginstal **Windows 11 Pro** (at
 ## Daftar Isi
 
 - [Cara Cepat (Pakai Script CLI Otomatis `linud.sh`)](#cara-cepat-pakai-script-cli-otomatis-linudsh)
+- [Otomatisasi Panel Linode via API v4 (`scripts/linud-api.sh`)](#otomatisasi-panel-linode-via-api-v4-scriptslinud-apish)
 - [Mengapa File dari Rescue Mode Bisa Dipakai di Mode Biasa?](#mengapa-file-dari-rescue-mode-bisa-dipakai-di-mode-biasa)
 - [Mengapa Tidak Bisa Langsung Menjalankan `reinstall.sh` di Linode?](#mengapa-tidak-bisa-langsung-menjalankan-reinstallsh-di-linode)
 - [Prasyarat](#prasyarat)
@@ -39,6 +40,46 @@ Alur pemakaiannya menggunakan skrip yang sama:
 1. **Di Rescue Mode:** pilih **Menu 3** (`Siapkan Partisi MBR + Debian 12 + GRUB`). Skrip otomatis mendeteksi disk yang terpasang (`/dev/sdb` atau `/dev/sdc`), mempartisi disk tersebut, menginstal Debian 12 + GRUB MBR, sekaligus **menyalin dirinya sendiri ke `/root/linud.sh` dan `/usr/local/bin/linud`** di dalam disk permanen sebelum unmount.
 2. **Reboot keluar dari Rescue Mode (`Direct Disk`):** login SSH ke Debian baru, lalu cukup ketik **`linud`** (tanpa perlu download ulang!) dan pilih **Menu 4** untuk memilih OS (Windows 11 / 10 / Server / Linux). Skrip juga **otomatis mem-patch `reinstall.sh`** apabila terdeteksi NIC Intel `e1000` (`0x8086:0x100e`) sehingga tidak akan berhenti error di Alpine Installer.
 3. *(Cadangan jika pernah menjalankan `reinstall.sh` manual tanpa `linud` dan kena error `INTEL NIC` di Alpine Installer)*: login SSH/Weblish sebagai `administrator`, jalankan `wget -O linud.sh https://raw.githubusercontent.com/Khoiru-rozikin19/Linud/main/linud.sh && sh linud.sh`, lalu pilih **Menu 6**.
+
+---
+
+## Otomatisasi Panel Linode via API v4 (`scripts/linud-api.sh`)
+
+Jika Anda memiliki **Linode Personal Access Token** (API Key dengan scope **Linodes: Read/Write**), Anda dapat menjalankan [`scripts/linud-api.sh`](scripts/linud-api.sh) dari komputer lokal (Linux / macOS / WSL / Git Bash) untuk mengotomatiskan langkah-langkah manual di Cloud Manager:
+
+- **Tahap 1 & 2 (`prepare-linode`):** mematikan VPS, menghapus disk lama, membuat disk `raw` penuh, mengatur Configuration Profile (`linode/direct-disk` + `fullvirt` + `/dev/sda` + mematikan helpers), lalu boot ke **Rescue Mode**.
+- **Tahap 4 (`boot-direct`):** boot ke profile `Direct Disk` setelah Debian MBR + GRUB siap.
+- **Tahap 7 (`watch-boot`):** memantau status VPS setelah Alpine Installer reboot dan otomatis memanggil **Power On** jika instance berhenti di status `offline`.
+- **Orkestrasi Penuh (`auto-install`):** menggabungkan API v4 dan SSH dari awal hingga akhir.
+
+> **Mengapa menggunakan API Key dan bukan StackScript?**
+> Linode **StackScript** hanya berjalan di atas image Linux standar (`ext4`) dan **tidak mendukung** disk `raw` kosong maupun mode `Direct Disk`. Dengan API v4, seluruh penyiapan disk `raw`, profile `Direct Disk`, hingga Auto Power On dapat dikendalikan penuh dari terminal lokal.
+
+### Contoh Penggunaan `linud-api.sh`
+
+**Prasyarat di komputer lokal:** `bash`, `curl`, `ssh`, serta `jq` atau `python3`/`python`.
+
+```bash
+export LINODE_TOKEN="isi_token_api_linode_anda"
+
+# 1. Lihat daftar VPS & Linode ID
+bash scripts/linud-api.sh list
+
+# 2. Simulasi aman (--dry-run) sebelum eksekusi nyata
+bash scripts/linud-api.sh prepare-linode --id 12345678 --dry-run
+
+# 3. Siapkan disk RAW + Direct Disk + masuk Rescue Mode (Tahap 1 & 2)
+bash scripts/linud-api.sh prepare-linode --id 12345678
+
+# 4. Boot keluar dari Rescue Mode ke Direct Disk (Tahap 4)
+bash scripts/linud-api.sh boot-direct --id 12345678
+
+# 5. Pantau & Auto Power On saat Alpine selesai reboot (Tahap 7)
+bash scripts/linud-api.sh watch-boot --id 12345678
+
+# Atau jalankan menu interaktif:
+bash scripts/linud-api.sh
+```
 
 ---
 
@@ -344,6 +385,7 @@ lalu otomatis me-reboot VPS untuk masuk ke **Windows Setup**.
 | :--- | :--- | :--- |
 | `README.md` | Referensi utama | Panduan lengkap step-by-step dari panel Linode hingga RDP |
 | [`linud.sh`](linud.sh) | **Semua tahap** (Rescue Mode, Linux Normal, Alpine Installer) | CLI menu interaktif all-in-one (otomatisasi Rescue Mode, pilihan lengkap Windows & Linux, fix Intel NIC) |
+| [`scripts/linud-api.sh`](scripts/linud-api.sh) | **Komputer Lokal** (Bash + `curl` + `jq`/`python`) | Otomatisasi panel Linode via API v4 (disk `raw`, `Direct Disk`, Rescue Mode, `watch-boot`, & orkestrasi SSH) |
 | [`scripts/rescue-prepare-debian.sh`](scripts/rescue-prepare-debian.sh) | **Linode Rescue Mode** (Finnix) | Membuat partisi MBR `/dev/sdc1`, install Debian 12 minimal + GRUB MBR |
 | [`scripts/install-windows.sh`](scripts/install-windows.sh) | **VPS Debian Biasa** (`Direct Disk`) | Download `reinstall.sh` dan menyiapkan instalasi Windows 11 Pro |
 | [`scripts/fix-intel-nic-and-retry.sh`](scripts/fix-intel-nic-and-retry.sh) | **Alpine Installer** (saat error `add_driver_intel_nic`) | Skip `add_driver_intel_nic` di `/trans.sh` dan jalankan ulang `sudo -n /trans.sh` |
