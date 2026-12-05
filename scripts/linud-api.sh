@@ -126,6 +126,10 @@ ensure_token() {
         msg_warn "LINODE_TOKEN tidak diset; menjalankan --dry-run dalam mode simulasi offline."
         return 0
     fi
+    if [ ! -t 0 ]; then
+        msg_err "LINODE_TOKEN belum diset pada environment (non-interactive shell)."
+        return 1
+    fi
     read_secret "Masukkan Linode Personal Access Token (LINODE_TOKEN): " LINODE_TOKEN
     if [ -z "${LINODE_TOKEN:-}" ]; then
         msg_err "LINODE_TOKEN tidak boleh kosong."
@@ -546,8 +550,8 @@ cmd_list() {
 # === SUBCOMMAND: INSPECT ===
 cmd_inspect() {
     check_base_deps
-    ensure_token
     require_linode_id
+    ensure_token
 
     if [ "$DRY_RUN" = "1" ] && [ -z "${LINODE_TOKEN:-}" ]; then
         api_call GET "/linode/instances/$LINODE_ID" >/dev/null
@@ -583,8 +587,8 @@ cmd_inspect() {
 # === SUBCOMMAND: PREPARE-LINODE (TAHAP 1 & 2) ===
 cmd_prepare_linode() {
     check_base_deps
-    ensure_token
     require_linode_id
+    ensure_token
 
     local inst_label="" inst_status="" max_disk="" inst_ip=""
     local disk_ids="" existing_direct_cfg=""
@@ -692,8 +696,8 @@ cmd_prepare_linode() {
 # === SUBCOMMAND: BOOT-DIRECT (TAHAP 4) ===
 cmd_boot_direct() {
     check_base_deps
-    ensure_token
     require_linode_id
+    ensure_token
 
     local target_cfg
     target_cfg=$(resolve_direct_disk_config "$LINODE_ID")
@@ -721,8 +725,8 @@ cmd_boot_direct() {
 # === SUBCOMMAND: WATCH-BOOT (TAHAP 7 AUTO POWER ON) ===
 cmd_watch_boot() {
     check_base_deps
-    ensure_token
     require_linode_id
+    ensure_token
 
     local target_cfg
     target_cfg=$(resolve_direct_disk_config "$LINODE_ID")
@@ -851,13 +855,12 @@ upload_and_run_script() {
 # === SUBCOMMAND: AUTO-INSTALL (ORCHESTRATOR END-TO-END) ===
 cmd_auto_install() {
     check_base_deps
-    ensure_token
-    require_linode_id
-
     if ! validate_port "$RDP_PORT" || ! validate_port "$SSH_PORT"; then
         msg_err "Port RDP ($RDP_PORT) atau SSH ($SSH_PORT) tidak valid (1-65535)."
         return 1
     fi
+    require_linode_id
+    ensure_token
 
     if [ -z "$ROOT_PASS" ]; then
         if [ "$DRY_RUN" = "1" ]; then
