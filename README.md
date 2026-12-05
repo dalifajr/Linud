@@ -1,0 +1,331 @@
+# Panduan Lengkap Install Windows di VPS Linode (via `bin456789/reinstall`)
+
+Dokumentasi lengkap langkah demi langkah untuk menginstal **Windows 11 Pro** (atau versi Windows lainnya) di VPS **Linode / Akamai Connected Cloud** menggunakan skrip [`bin456789/reinstall`](https://github.com/bin456789/reinstall).
+
+> **Peringatan:** Seluruh proses ini akan **menghapus seluruh isi disk VPS**. Pastikan Anda sudah mem-backup semua data penting sebelum memulai.
+
+---
+
+## Daftar Isi
+
+- [Mengapa Tidak Bisa Langsung Menjalankan `reinstall.sh` di Linode?](#mengapa-tidak-bisa-langsung-menjalankan-reinstallsh-di-linode)
+- [Prasyarat](#prasyarat)
+- [Tahap 1: Konfigurasi Disk & Profile di Panel Linode](#tahap-1-konfigurasi-disk--profile-di-panel-linode)
+- [Tahap 2: Masuk Rescue Mode & Aktifkan SSH](#tahap-2-masuk-rescue-mode--aktifkan-ssh)
+- [Tahap 3: Buat Partisi MBR + Debian Minimal + GRUB (di Rescue Mode)](#tahap-3-buat-partisi-mbr--debian-minimal--grub-di-rescue-mode)
+- [Tahap 4: Keluar dari Rescue Mode (Boot `Direct Disk`)](#tahap-4-keluar-dari-rescue-mode-boot-direct-disk)
+- [Tahap 5: Jalankan `bin456789/reinstall` (di VPS Debian Biasa)](#tahap-5-jalankan-bin456789reinstall-di-vps-debian-biasa)
+- [Tahap 6: Mengatasi Error `ADD DRIVERS: INTEL NIC` di Alpine Installer](#tahap-6-mengatasi-error-add-drivers-intel-nic-di-alpine-installer)
+- [Tahap 7: Pantau Windows Setup (Glish) & Login RDP](#tahap-7-pantau-windows-setup-glish--login-rdp)
+- [Struktur File Proyek](#struktur-file-proyek)
+- [Troubleshooting Singkat](#troubleshooting-singkat)
+
+---
+
+## Mengapa Tidak Bisa Langsung Menjalankan `reinstall.sh` di Linode?
+
+Image Linux bawaan Linode memiliki struktur khusus yang tidak cocok langsung dengan `bin456789/reinstall`:
+
+1. **Disk tanpa tabel partisi & tanpa GRUB MBR:**
+   Secara default Linode mem-boot VPS memakai GRUB2 eksternal milik Linode, dengan disk utama berada di `/dev/sdb` (raw `ext4` tanpa tabel partisi) dan `/dev/sda` berisi `swap`. `reinstall.sh` akan langsung gagal dengan error `Unknown bootloader type.` karena tidak menemukan string `GRUB` di MBR disk utama.
+2. **Linux bawaan tidak boleh dipaksa `grub-install`:**
+   Karena `ext4` dimulai tepat di awal raw disk (tanpa offset partisi 1 MiB), menjalankan `grub-install` langsung ke `/dev/sdb` dapat merusak superblock filesystem.
+3. **Syarat boot Windows di Linode:**
+   Linode hanya bisa mem-boot Windows apabila:
+   - **Kernel** pada Configuration Profile diset ke **`Direct Disk`**
+   - **VM Mode** diset ke **`Full Virtualization`**
+   - Disk target Windows terpasang di slot **`/dev/sda`**
+   - Semua **Filesystem/Boot Helpers** dimatikan
+
+Solusinya adalah menyiapkan **1 disk `raw` di `/dev/sda`** (`Direct Disk`), mengisi partisi MBR + Debian minimal + GRUB lewat **Rescue Mode**, lalu menjalankan `reinstall.sh` dari Debian tersebut.
+
+---
+
+## Prasyarat
+
+- VPS Linode arsitektur `x86_64` (KVM), RAM minimal **1 GB** (disarankan ≥ 2–4 GB untuk Windows 10/11), disk minimal **25 GB**.
+- Akses ke **Linode Cloud Manager** (termasuk **LISH / Glish Console**).
+- Klien **Remote Desktop (RDP)** di komputer lokal untuk login setelah Windows terpasang.
+
+---
+
+## Tahap 1: Konfigurasi Disk & Profile di Panel Linode
+
+### 1.1 Buat Disk `raw` di Tab **Storage**
+1. Buka halaman VPS Anda di panel Linode, klik **Power Off** dan tunggu hingga status menjadi **Offline**.
+2. Buka tab **Storage**.
+3. Hapus seluruh disk yang ada (misalnya `swap` dan disk utama lama) melalui menu aksi (`...` -> **Delete**).
+4. Klik **Add a Disk** -> **Create Empty Disk**:
+   - **Label:** bebas (misalnya `windows`)
+   - **Filesystem:** **`raw`**
+   - **Size:** isi dengan kapasitas maksimal yang tersedia
+5. Klik **Create**.
+
+### 1.2 Atur Configuration Profile ke **Direct Disk**
+1. Buka tab **Configurations**.
+2. Klik **Edit** pada Configuration Profile yang ada (atau **Add Configuration** jika kosong).
+3. Atur nilai berikut:
+   - **VM Mode:** `Full Virtualization`
+   - **Boot Settings -> Kernel:** **`Direct Disk`**
+   - **Block Device Assignment:**
+     - **`/dev/sda`:** pilih disk `raw` yang baru dibuat
+     - **`/dev/sdb`** (dan slot lainnya): **None** (kosong)
+     - **Root / Boot Device:** `Standard` (`/dev/sda`)
+   - **Filesystem/Boot Helpers** (bagian bawah): ubah semua toggle ke **Off**.
+4. Klik **Save Changes** *(jangan Power On dulu)*.
+
+---
+
+## Tahap 2: Masuk Rescue Mode & Aktifkan SSH
+
+1. Di halaman VPS panel Linode, klik menu **Rescue**.
+2. Pada slot **`/dev/sda`**, pilih disk `raw` Anda (slot lain biarkan kosong), lalu klik **Reboot into Rescue Mode**.
+3. Tunggu sampai status **Running**, lalu klik **Launch LISH Console** (tab **Weblish**).
+4. Setelah prompt Finnix muncul (tekan Enter jika layar kosong), jalankan perintah berikut di LISH untuk mengaktifkan SSH:
+
+```bash
+# Set password root sementara untuk Rescue Mode
+passwd
+
+# Izinkan login root via SSH dan jalankan sshd
+sed -i 's/^#*PermitRootLogin.*/PermitRootLogin yes/' /etc/ssh/sshd_config
+service ssh start || systemctl start ssh
+```
+
+Sekarang Anda dapat login SSH dari komputer lokal ke `root@<IP_VPS>`.
+
+---
+
+## Tahap 3: Buat Partisi MBR + Debian Minimal + GRUB (di Rescue Mode)
+
+> **Catatan Penting:** Di dalam Linode Rescue Mode (Finnix), disk utama Anda terdeteksi sebagai **`/dev/sdc`** (bukan `/dev/sda`). Pastikan dengan perintah `lsblk` sebelum memformat.
+
+Anda bisa menjalankan skrip otomatis [`scripts/rescue-prepare-debian.sh`](scripts/rescue-prepare-debian.sh) atau menjalankan perintah lengkap di bawah ini satu per satu di **Rescue Mode**:
+
+```bash
+# 1. Pastikan disk target (/dev/sdc berukuran penuh, misal 320G)
+lsblk
+
+# 2. Buat tabel partisi MBR (msdos) + 1 partisi primary mulai offset 1MiB
+parted -s /dev/sdc mklabel msdos
+parted -s /dev/sdc mkpart primary ext4 1MiB 100%
+parted -s /dev/sdc set 1 boot on
+partprobe /dev/sdc || true
+udevadm settle || sleep 2
+
+# 3. Format ext4 dan mount ke /mnt
+mkfs.ext4 -F -L root /dev/sdc1
+mount /dev/sdc1 /mnt
+
+# 4. Install sistem dasar Debian 12 (Bookworm)
+debootstrap --include=openssh-server,ifupdown,isc-dhcp-client,curl,wget,ca-certificates,locales \
+  bookworm /mnt http://deb.debian.org/debian
+
+# 5. Buat fstab berbasis UUID (wajib UUID karena saat boot normal sdc menjadi sda)
+UUID=$(blkid -s UUID -o value /dev/sdc1)
+cat > /mnt/etc/fstab <<EOF
+UUID=$UUID / ext4 errors=remount-ro 0 1
+EOF
+
+# 6. Konfigurasi hostname, DNS, dan DHCP eth0
+echo "debian" > /mnt/etc/hostname
+cat > /mnt/etc/hosts <<EOF
+127.0.0.1 localhost
+127.0.1.1 debian
+EOF
+
+printf "nameserver 1.1.1.1\nnameserver 8.8.8.8\n" > /mnt/etc/resolv.conf
+
+cat > /mnt/etc/network/interfaces <<EOF
+source /etc/network/interfaces.d/*
+
+auto lo
+iface lo inet loopback
+
+auto eth0
+iface eth0 inet dhcp
+EOF
+
+# 7. Mount pseudo-filesystem untuk chroot
+mount --bind /dev /mnt/dev
+mount --bind /dev/pts /mnt/dev/pts
+mount -t proc /proc /mnt/proc
+mount -t sysfs /sys /mnt/sys
+mount -t tmpfs tmpfs /mnt/run
+
+# 8. Masuk chroot: install kernel + GRUB MBR, aktifkan SSH root, konfigurasi serial LISH
+chroot /mnt /bin/bash -e <<'CHROOT'
+export DEBIAN_FRONTEND=noninteractive
+apt-get update
+apt-get install -y linux-image-amd64 grub-pc
+
+# Ganti <PASSWORD_SSH> dengan password root sementara yang Anda inginkan
+echo "root:<PASSWORD_SSH>" | chpasswd
+sed -i 's/^#\?PermitRootLogin.*/PermitRootLogin yes/' /etc/ssh/sshd_config
+sed -i 's/^#\?PasswordAuthentication.*/PasswordAuthentication yes/' /etc/ssh/sshd_config
+
+sed -i 's/^GRUB_CMDLINE_LINUX_DEFAULT=.*/GRUB_CMDLINE_LINUX_DEFAULT="console=ttyS0,19200n8 net.ifnames=0"/' /etc/default/grub
+sed -i 's/^#\?GRUB_TERMINAL=.*/GRUB_TERMINAL="console serial"/' /etc/default/grub
+echo 'GRUB_SERIAL_COMMAND="serial --speed=19200 --unit=0 --word=8 --parity=no --stop=1"' >> /etc/default/grub
+
+grub-install --target=i386-pc --recheck /dev/sdc
+update-grub
+CHROOT
+
+# 9. Verifikasi MBR GRUB dan tabel partisi
+head -c 446 /dev/sdc | tail -c 128 | grep -a -Fq GRUB && echo "GRUB_MBR_OK" || echo "GRUB_MBR_MISSING"
+fdisk -l /dev/sdc
+
+# 10. Unmount dengan rapi sebelum reboot
+umount -R /mnt
+sync
+```
+
+Pastikan output menampilkan **`GRUB_MBR_OK`** dan partisi `/dev/sdc1` berstatus boot (`*`).
+
+---
+
+## Tahap 4: Keluar dari Rescue Mode (Boot `Direct Disk`)
+
+1. Di panel Linode, klik tombol **Reboot** biasa *(bukan Rescue)* agar VPS keluar dari Rescue Mode dan booting menggunakan profile **`Direct Disk`**.
+2. Tunggu ~1 menit hingga status **Running** (atau muncul `debian login:` di LISH Console).
+3. Login kembali via SSH ke `root@<IP_VPS>` dengan `<PASSWORD_SSH>`, lalu verifikasi kondisi disk dan bootloader dari **VPS Debian biasa**:
+
+```bash
+lsblk
+head -c 446 /dev/sda | tail -c 128 | grep -a -Fq GRUB && echo "GRUB_MBR_OK"
+ip -br addr
+```
+
+Output yang diharapkan:
+- Disk utama sekarang berada di `/dev/sda` dengan partisi `/dev/sda1` termount di `/`.
+- Muncul `GRUB_MBR_OK`.
+- `eth0` mendapat IP publik VPS.
+
+*(Jika dari komputer lokal muncul peringatan SSH host key changed, jalankan `ssh-keygen -R <IP_VPS>` terlebih dahulu.)*
+
+---
+
+## Tahap 5: Jalankan `bin456789/reinstall` (di VPS Debian Biasa)
+
+Jalankan perintah berikut pada **VPS Debian biasa** (atau gunakan [`scripts/install-windows.sh`](scripts/install-windows.sh)):
+
+```bash
+cd /root
+curl -fsSLO https://raw.githubusercontent.com/bin456789/reinstall/main/reinstall.sh
+
+bash reinstall.sh windows \
+  --image-name "Windows 11 Pro" \
+  --lang en-us \
+  --username administrator \
+  --password "<PASSWORD_WINDOWS>" \
+  --allow-ping
+```
+
+> **Penjelasan opsi:**
+> - `--image-name "Windows 11 Pro"`: nama edisi di dalam ISO resmi Windows 11.
+> - `--lang en-us`: bahasa sistem (`en-us`, `id-id` tidak tersedia untuk ISO otomatis; daftar lengkap ada di repo `bin456789/reinstall`).
+> - `--username administrator`: memakai akun bawaan `Administrator` (username ini juga dipakai untuk SSH sementara saat di Alpine Installer).
+> - `--password "<PASSWORD_WINDOWS>"`: password Administrator Windows sekaligus password SSH sementara selama proses instalasi.
+> - `--allow-ping`: mengizinkan ICMP Ping di Windows Firewall.
+
+Jika `reinstall.sh` selesai tanpa error dan menampilkan pesan peringatan bahwa reboot akan memulai instalasi otomatis, jalankan:
+
+```bash
+reboot
+```
+
+Setelah reboot:
+- VPS akan masuk ke **Alpine Linux Installer** (bisa dipantau di tab **Weblish** LISH Console).
+- Skrip akan mengunduh ISO Windows 11 (~8.5 GiB).
+
+---
+
+## Tahap 6: Mengatasi Error `ADD DRIVERS: INTEL NIC` di Alpine Installer
+
+### Masalah yang Terjadi
+Pada VM KVM Linode, adapter jaringan terdeteksi sebagai **Intel `e1000`** (`PCI\VEN_8086&DEV_100E`). Ketika `/trans.sh` mendeteksi vendor `8086`, skrip otomatis memanggil fungsi `add_driver_intel_nic` untuk men-scrape halaman download Intel (`727998.html`), yang sering gagal (`***** ERROR ***** Line ... return 1`) karena perubahan/proteksi pada situs Intel.
+
+Padahal, driver untuk `PCI\VEN_8086&DEV_100E` (`nete1g3e.inf` / `E1G6032E.sys`) **sudah tersedia secara bawaan (inbox)** di dalam `install.wim` Windows 11 Pro, dan controller disk Linode menggunakan IDE/ATA standar.
+
+### Solusi (Dijalankan via SSH ke Alpine Installer)
+
+1. Masuk via SSH ke Alpine Installer menggunakan username **`administrator`** (bukan `root`!) dan `<PASSWORD_WINDOWS>`:
+   ```bash
+   ssh-keygen -R <IP_VPS>
+   ssh administrator@<IP_VPS>
+   ```
+   *(Catatan: di Alpine Installer ini, `sudo` merupakan shim dari `doas` — gunakan `sudo -n`, bukan `sudo -S`.)*
+
+2. (Opsional) Verifikasi perangkat jaringan dan keberadaan driver bawaan di `install.wim`:
+   ```sh
+   # Cek PCI ID NIC
+   cat /sys/class/net/eth0/device/vendor /sys/class/net/eth0/device/device
+
+   # Cek indeks Windows 11 Pro & keberadaan nete1g3e.inf di install.wim
+   wimlib-imagex info /iso/sources/install.wim | grep -E "Index:|Name:"
+   wimlib-imagex dir /iso/sources/install.wim 5 --path=/Windows/System32/DriverStore/FileRepository | grep -i "nete1g3e"
+   ```
+
+3. Nonaktifkan pemanggilan `add_driver_intel_nic` di `/trans.sh`, lalu jalankan ulang `/trans.sh`:
+   ```sh
+   # Cek baris pemanggilan add_driver_intel_nic
+   grep -n "add_driver_intel_nic" /trans.sh
+
+   # Komentari hanya baris pemanggilannya (bukan definisi fungsinya)
+   sudo -n sed -i 's/^[[:space:]]*add_driver_intel_nic$/            : # skip add_driver_intel_nic/' /trans.sh
+
+   # Pastikan perubahan sudah benar
+   grep -n -C 2 "add_driver_intel_nic" /trans.sh
+
+   # Jalankan ulang instalasi
+   sudo -n /trans.sh
+   ```
+   *(Atau jalankan perintah pada [`scripts/fix-intel-nic-and-retry.sh`](scripts/fix-intel-nic-and-retry.sh).)*
+
+Jika berhasil, proses akan berjalan sampai akhir dan menampilkan:
+```text
+Installing for i386-pc platform.
+Installation finished. No error reported.
+***** DONE *****
+```
+lalu otomatis me-reboot VPS untuk masuk ke **Windows Setup**.
+
+---
+
+## Tahap 7: Pantau Windows Setup (Glish) & Login RDP
+
+1. Buka **Launch LISH Console** di panel Linode dan pilih tab **Glish** (tampilan grafis).
+2. **Penting (Khusus Linode):** Jika di Glish muncul pesan *"Please power on your Linode to use Glish"* (atau status VPS di panel menjadi **Offline**) setelah Alpine reboot, klik tombol **Power On** di panel Linode agar VPS booting ke Windows Setup.
+3. Tunggu **10–20 menit** hingga Windows Setup selesai (VPS akan reboot otomatis 1–2 kali; **jangan matikan/reboot manual** selama proses ini).
+4. Setelah di **Glish** tampil layar login/lock screen Windows 11, login menggunakan **Remote Desktop (RDP)**:
+   - **Host / IP:** `<IP_VPS>` (port `3389`)
+   - **Username:** `administrator` *(atau `.\administrator`)*
+   - **Password:** `<PASSWORD_WINDOWS>`
+
+### Langkah Pasca-Install (Disarankan)
+- Cek partisi disk di **Disk Management** (`Win + R` -> `diskmgmt.msc`) jika ada sisa ruang/partisi installer sementara yang bisa dihapus atau digabung ke drive `C:`.
+- Ganti password `Administrator` atau atur firewall (batasi port `3389` melalui Windows Firewall / Linode Cloud Firewall).
+
+---
+
+## Struktur File Proyek
+
+| File | Lingkungan Eksekusi | Fungsi |
+| :--- | :--- | :--- |
+| `README.md` | Referensi utama | Panduan lengkap step-by-step dari panel Linode hingga RDP |
+| [`scripts/rescue-prepare-debian.sh`](scripts/rescue-prepare-debian.sh) | **Linode Rescue Mode** (Finnix) | Membuat partisi MBR `/dev/sdc1`, install Debian 12 minimal + GRUB MBR |
+| [`scripts/install-windows.sh`](scripts/install-windows.sh) | **VPS Debian Biasa** (`Direct Disk`) | Download `reinstall.sh` dan menyiapkan instalasi Windows 11 Pro |
+| [`scripts/fix-intel-nic-and-retry.sh`](scripts/fix-intel-nic-and-retry.sh) | **Alpine Installer** (saat error `add_driver_intel_nic`) | Skip `add_driver_intel_nic` di `/trans.sh` dan jalankan ulang `sudo -n /trans.sh` |
+
+---
+
+## Troubleshooting Singkat
+
+| Masalah | Penyebab | Solusi |
+| :--- | :--- | :--- |
+| `Permission denied (publickey)` saat SSH awal | `PasswordAuthentication` / `PermitRootLogin` nonaktif di `sshd_config` | Aktifkan lewat LISH Console dan cek `/etc/ssh/sshd_config.d/`, lalu `systemctl restart ssh` |
+| `Unknown bootloader type.` saat run `reinstall.sh` | Disk default Linode tanpa partisi & tanpa GRUB MBR | Ikuti **Tahap 1 – Tahap 4** untuk pakai `raw` disk `/dev/sda` + `Direct Disk` + GRUB MBR |
+| `***** ERROR *****` di `ADD DRIVERS: INTEL NIC` | Scraping halaman Intel `727998.html` gagal, padahal driver `e1000` sudah ada di `install.wim` | Ikuti **Tahap 6** untuk skip `add_driver_intel_nic` dan ulangi `sudo -n /trans.sh` |
+| `sudo: invalid option -- 'S'` di Alpine Installer | `sudo` di Alpine adalah `doas-sudo-shim` | Gunakan `sudo -n <perintah>` |
+| Glish tampil *"Please power on your Linode to use Glish"* | Reboot dari Alpine membuat instance Linode berhenti di status Offline | Klik **Power On** di panel Linode lalu buka kembali tab **Glish** |
