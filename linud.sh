@@ -6,7 +6,7 @@
 
 set -u
 
-LINUD_REPO_RAW="https://raw.githubusercontent.com/Khoiru-rozikin19/Linud/main"
+LINUD_REPO_RAW="https://raw.githubusercontent.com/dalifajr/Linud/main"
 REINSTALL_SH_URL="https://raw.githubusercontent.com/bin456789/reinstall/main/reinstall.sh"
 
 # === WARNA ANSI ===
