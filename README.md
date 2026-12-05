@@ -36,9 +36,9 @@ sh linud.sh
 ```
 
 Alur pemakaiannya menggunakan skrip yang sama:
-1. **Di Rescue Mode:** pilih **Menu 3** (`Siapkan Partisi MBR + Debian 12 + GRUB`). Skrip akan mempartisi `/dev/sdc`, menginstal Debian 12 + GRUB MBR, sekaligus **menyalin dirinya sendiri ke `/root/linud.sh` dan `/usr/local/bin/linud`** di dalam disk permanen sebelum unmount.
-2. **Reboot keluar dari Rescue Mode (`Direct Disk`):** login SSH ke Debian baru, lalu cukup ketik **`linud`** (tanpa perlu download ulang!) dan pilih **Menu 4** untuk memilih OS (Windows 11 / 10 / Server / Linux) lalu reboot.
-3. **Jika di Alpine Installer terkena error `INTEL NIC`:** login SSH sebagai `administrator`, jalankan ulang `curl -fsSLO https://raw.githubusercontent.com/Khoiru-rozikin19/Linud/main/linud.sh && sh linud.sh` dan pilih **Menu 6**.
+1. **Di Rescue Mode:** pilih **Menu 3** (`Siapkan Partisi MBR + Debian 12 + GRUB`). Skrip otomatis mendeteksi disk yang terpasang (`/dev/sdb` atau `/dev/sdc`), mempartisi disk tersebut, menginstal Debian 12 + GRUB MBR, sekaligus **menyalin dirinya sendiri ke `/root/linud.sh` dan `/usr/local/bin/linud`** di dalam disk permanen sebelum unmount.
+2. **Reboot keluar dari Rescue Mode (`Direct Disk`):** login SSH ke Debian baru, lalu cukup ketik **`linud`** (tanpa perlu download ulang!) dan pilih **Menu 4** untuk memilih OS (Windows 11 / 10 / Server / Linux). Skrip juga **otomatis mem-patch `reinstall.sh`** apabila terdeteksi NIC Intel `e1000` (`0x8086:0x100e`) sehingga tidak akan berhenti error di Alpine Installer.
+3. *(Cadangan jika pernah menjalankan `reinstall.sh` manual tanpa `linud` dan kena error `INTEL NIC` di Alpine Installer)*: login SSH/Weblish sebagai `administrator`, jalankan `wget -O linud.sh https://raw.githubusercontent.com/Khoiru-rozikin19/Linud/main/linud.sh && sh linud.sh`, lalu pilih **Menu 6**.
 
 ---
 
@@ -268,7 +268,9 @@ Setelah reboot:
 
 ---
 
-## Tahap 6: Mengatasi Error `ADD DRIVERS: INTEL NIC` di Alpine Installer
+## Tahap 6: Mengatasi Error `ADD DRIVERS: INTEL NIC` di Alpine Installer *(Otomatis di `linud.sh`, Cadangan jika Manual)*
+
+> **Catatan:** Jika Anda menjalankan instalasi lewat **Menu 4 pada `linud.sh` terbaru**, skrip otomatis mendeteksi NIC Intel `e1000` (`0x8086:0x100e`) dan mem-patch `reinstall.sh` sebelum reboot, sehingga tahap ini tidak perlu dilakukan lagi. Bagian ini tetap disediakan sebagai panduan apabila Anda menjalankan `reinstall.sh` secara manual.
 
 ### Masalah yang Terjadi
 Pada VM KVM Linode, adapter jaringan terdeteksi sebagai **Intel `e1000`** (`PCI\VEN_8086&DEV_100E`). Ketika `/trans.sh` mendeteksi vendor `8086`, skrip otomatis memanggil fungsi `add_driver_intel_nic` untuk men-scrape halaman download Intel (`727998.html`), yang sering gagal (`***** ERROR ***** Line ... return 1`) karena perubahan/proteksi pada situs Intel.

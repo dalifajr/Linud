@@ -82,6 +82,36 @@ detect_env() {
     fi
 }
 
+get_rescue_disk() {
+    lsblk -dn -b -o NAME,SIZE,TYPE 2>/dev/null | \
+        awk '$3 == "disk" && $1 !~ /^(zram|loop|sr)/ && $2 > 1073741824 {print "/dev/" $1; exit}'
+}
+
+is_intel_e1000_nic() {
+    for d in /sys/class/net/e*; do
+        [ -f "$d/device/vendor" ] || continue
+        v=$(cat "$d/device/vendor" 2>/dev/null || true)
+        dev=$(cat "$d/device/device" 2>/dev/null || true)
+        case "$v:$dev" in
+            *8086*:*100e*|*8086*:*100E*) return 0 ;;
+        esac
+    done
+    return 1
+}
+
+patch_reinstall_intel_nic() {
+    rfile="$1"
+    if grep -q 'chmod a+x \$initrd_dir/trans.sh' "$rfile"; then
+        sed -i '/chmod a+x \$initrd_dir\/trans.sh/a\    sed -i "s/^[[:space:]]*add_driver_intel_nic$/            : # skip add_driver_intel_nic (auto-patched by linud.sh)/" "\$initrd_dir/trans.sh"' "$rfile"
+        if grep -q 'auto-patched by linud.sh' "$rfile"; then
+            msg_ok "Auto-patch Intel NIC (e1000) berhasil diterapkan ke reinstall.sh (mencegah error Alpine)."
+            return 0
+        fi
+    fi
+    msg_warn "Gagal menerapkan auto-patch Intel NIC; jika Alpine error nanti, pakai Menu 6."
+    return 0
+}
+
 get_primary_ip() {
     ip -4 -o addr show scope global 2>/dev/null | awk '{print $4}' | head -n 1
 }
@@ -113,9 +143,12 @@ show_header() {
 
     disk_info="-"
     if [ "$ENV_MODE" = "RESCUE_MODE" ]; then
-        if [ -b /dev/sdc ]; then
-            sdc_sz=$(lsblk -dn -o SIZE /dev/sdc 2>/dev/null || echo "?")
-            disk_info="/dev/sdc ($sdc_sz)"
+        r_disk=$(get_rescue_disk)
+        if [ -n "$r_disk" ]; then
+            r_sz=$(lsblk -dn -o SIZE "$r_disk" 2>/dev/null | tr -d ' ')
+            disk_info="$r_disk ($r_sz)"
+        else
+            disk_info="Tidak ada disk >1GB terdeteksi (cek form Rescue Linode)"
         fi
     else
         rdev=$(get_root_disk)
@@ -236,8 +269,11 @@ action_rescue_prepare_debian() {
     lsblk -o NAME,SIZE,TYPE,FSTYPE,LABEL,MOUNTPOINTS 2>/dev/null || lsblk
     printf "\n"
 
-    default_disk="/dev/sdc"
-    [ ! -b /dev/sdc ] && [ -b /dev/sda ] && default_disk="/dev/sda"
+    default_disk=$(get_rescue_disk)
+    if [ -z "$default_disk" ]; then
+        default_disk="/dev/sdb"
+        [ ! -b /dev/sdb ] && [ -b /dev/sdc ] && default_disk="/dev/sdc"
+    fi
     printf "Masukkan target disk [%s]: " "$default_disk"
     read -r target_disk
     [ -z "$target_disk" ] && target_disk="$default_disk"
@@ -466,6 +502,15 @@ run_windows_install() {
     cd /root || return
     msg_info "Mengunduh reinstall.sh terbaru dari bin456789/reinstall..."
     curl -fsSLO "$REINSTALL_SH_URL" || { msg_err "Gagal mengunduh reinstall.sh"; pause_prompt; return; }
+
+    if is_intel_e1000_nic; then
+        msg_info "Terdeteksi NIC Intel e1000 (0x8086:0x100e). Menerapkan auto-patch agar tidak gagal scrape Intel..."
+        patch_reinstall_intel_nic /root/reinstall.sh
+    elif grep -iq 8086 /sys/class/net/e*/device/vendor 2>/dev/null; then
+        if confirm_yes "Terdeteksi NIC Intel (8086). Terapkan patch skip download driver Intel (hindari error scrape)?"; then
+            patch_reinstall_intel_nic /root/reinstall.sh
+        fi
+    fi
 
     # Bangun argumen dengan aman tanpa eval
     set -- reinstall.sh windows --image-name "$win_image" --username "$win_user" --rdp-port "$rdp_port" --ssh-port "$ssh_port"
