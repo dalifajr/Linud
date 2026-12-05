@@ -9,7 +9,7 @@ Dokumentasi lengkap langkah demi langkah untuk menginstal **Windows 11 Pro** (at
 ## Daftar Isi
 
 - [Cara Cepat (Pakai Script CLI Otomatis `linud.sh`)](#cara-cepat-pakai-script-cli-otomatis-linudsh)
-- [Otomatisasi Panel Linode via API v4 (`scripts/linud-api.sh`)](#otomatisasi-panel-linode-via-api-v4-scriptslinud-apish)
+- [Otomatisasi Penuh via StackScript + Linode API v4 (`scripts/linud-api.sh`)](#otomatisasi-penuh-via-stackscript--linode-api-v4-scriptslinud-apish)
 - [Mengapa File dari Rescue Mode Bisa Dipakai di Mode Biasa?](#mengapa-file-dari-rescue-mode-bisa-dipakai-di-mode-biasa)
 - [Mengapa Tidak Bisa Langsung Menjalankan `reinstall.sh` di Linode?](#mengapa-tidak-bisa-langsung-menjalankan-reinstallsh-di-linode)
 - [Prasyarat](#prasyarat)
@@ -43,17 +43,17 @@ Alur pemakaiannya menggunakan skrip yang sama:
 
 ---
 
-## Otomatisasi Panel Linode via API v4 (`scripts/linud-api.sh`)
+## Otomatisasi Penuh via StackScript + Linode API v4 (`scripts/linud-api.sh`)
 
-Jika Anda memiliki **Linode Personal Access Token** (API Key dengan scope **Linodes: Read/Write**), Anda dapat menjalankan [`scripts/linud-api.sh`](scripts/linud-api.sh) dari komputer lokal (Linux / macOS / WSL / Git Bash) untuk mengotomatiskan langkah-langkah manual di Cloud Manager:
+Jika Anda memiliki **Linode Personal Access Token** (scope **Linodes: Read/Write** dan **StackScripts: Read/Write**), Anda dapat menjalankan [`scripts/linud-api.sh`](scripts/linud-api.sh) dari komputer lokal (Linux / macOS / WSL / Git Bash) untuk memasang Windows **dalam 1 perintah tanpa membuka Weblish/LISH dan tanpa Rescue Mode manual**.
 
-- **Tahap 1 & 2 (`prepare-linode`):** mematikan VPS, menghapus disk lama, membuat disk `raw` penuh, mengatur Configuration Profile (`linode/direct-disk` + `fullvirt` + `/dev/sda` + mematikan helpers), lalu boot ke **Rescue Mode**.
-- **Tahap 4 (`boot-direct`):** boot ke profile `Direct Disk` setelah Debian MBR + GRUB siap.
-- **Tahap 7 (`watch-boot`):** memantau status VPS setelah Alpine Installer reboot dan otomatis memanggil **Power On** jika instance berhenti di status `offline`.
-- **Orkestrasi Penuh (`auto-install`):** menggabungkan API v4 dan SSH dari awal hingga akhir.
+### Cara Kerja Mode Zero-LISH Dual-Disk + StackScript (`deploy` / `create`)
+1. **Sinkronisasi StackScript (`stackscript-sync`):** mengunggah [`scripts/stackscript-bootstrap.sh`](scripts/stackscript-bootstrap.sh) (lengkap dengan UDF) sebagai StackScript privat di akun Linode Anda.
+2. **Bootstrap Dual-Disk Otomatis:** API membuat **Disk A** (`linode/debian12` ~4 GiB + StackScript UDF) dan **Disk B** (`raw`). Saat Disk A menyala, StackScript otomatis membangun partisi MBR + Debian 12 + GRUB + `linud-stage2.service` (dengan auto-patch Intel NIC `e1000`) ke Disk B lalu `poweroff`.
+3. **Cleanup & Ekspansi 100% Kapasitas:** begitu API mendeteksi VPS `offline`, `linud-api.sh` otomatis **menghapus Disk A sementara** dan **memperluas Disk B (`raw`) ke 100% kapasitas `specs.disk`**, lalu mem-boot ke profile `Direct Disk`.
+4. **Stage 2 → Alpine → Auto Power On (`watch-boot`):** `linud-stage2.service` otomatis menjalankan `reinstall.sh` yang sudah di-patch lalu reboot ke Alpine Installer. Begitu Alpine selesai dan instance berhenti di `offline`, `linud-api.sh` otomatis memicu **Power On** ke Windows Setup.
 
-> **Mengapa menggunakan API Key dan bukan StackScript?**
-> Linode **StackScript** hanya berjalan di atas image Linux standar (`ext4`) dan **tidak mendukung** disk `raw` kosong maupun mode `Direct Disk`. Dengan API v4, seluruh penyiapan disk `raw`, profile `Direct Disk`, hingga Auto Power On dapat dikendalikan penuh dari terminal lokal.
+> **Keamanan Kredensial:** `LINODE_TOKEN` **tidak pernah** dikirim ke VPS atau disimpan di UDF; token tetap berada di PC lokal Anda. Disk A dihapus segera setelah Stage 1 selesai, dan file `/root/.linud-stage2.env` di Disk B dihapus sebelum reboot ke Alpine.
 
 ### Contoh Penggunaan `linud-api.sh`
 
@@ -65,21 +65,21 @@ export LINODE_TOKEN="isi_token_api_linode_anda"
 # 1. Lihat daftar VPS & Linode ID
 bash scripts/linud-api.sh list
 
-# 2. Simulasi aman (--dry-run) sebelum eksekusi nyata
-bash scripts/linud-api.sh prepare-linode --id 12345678 --dry-run
+# 2. Simulasi aman (--dry-run) untuk melihat seluruh alur API + StackScript
+bash scripts/linud-api.sh deploy --id 12345678 --image "Windows 11 Pro" --dry-run
 
-# 3. Siapkan disk RAW + Direct Disk + masuk Rescue Mode (Tahap 1 & 2)
-bash scripts/linud-api.sh prepare-linode --id 12345678
+# 3. [Zero-LISH] Deploy Windows ke VPS yang sudah ada (tanpa Weblish/Rescue)
+bash scripts/linud-api.sh deploy --id 12345678 --image "Windows 11 Pro" --rdp-port 3389
 
-# 4. Boot keluar dari Rescue Mode ke Direct Disk (Tahap 4)
-bash scripts/linud-api.sh boot-direct --id 12345678
+# 4. [Zero-LISH] Buat VPS Linode baru + langsung install Windows dalam 1 perintah
+bash scripts/linud-api.sh create --region ap-south --type g6-standard-2 --label win11 --image "Windows 11 Pro"
 
-# 5. Pantau & Auto Power On saat Alpine selesai reboot (Tahap 7)
-bash scripts/linud-api.sh watch-boot --id 12345678
-
-# Atau jalankan menu interaktif:
+# 5. Sinkronisasi StackScript saja, atau jalankan menu interaktif:
+bash scripts/linud-api.sh stackscript-sync
 bash scripts/linud-api.sh
 ```
+
+*(Mode cadangan Rescue Mode tetap tersedia melalui subcommand `prepare-linode`, `boot-direct`, `watch-boot`, dan `auto-install`.)*
 
 ---
 
@@ -385,9 +385,10 @@ lalu otomatis me-reboot VPS untuk masuk ke **Windows Setup**.
 | :--- | :--- | :--- |
 | `README.md` | Referensi utama | Panduan lengkap step-by-step dari panel Linode hingga RDP |
 | [`linud.sh`](linud.sh) | **Semua tahap** (Rescue Mode, Linux Normal, Alpine Installer) | CLI menu interaktif all-in-one (otomatisasi Rescue Mode, pilihan lengkap Windows & Linux, fix Intel NIC) |
-| [`scripts/linud-api.sh`](scripts/linud-api.sh) | **Komputer Lokal** (Bash + `curl` + `jq`/`python`) | Otomatisasi panel Linode via API v4 (disk `raw`, `Direct Disk`, Rescue Mode, `watch-boot`, & orkestrasi SSH) |
+| [`scripts/linud-api.sh`](scripts/linud-api.sh) | **Komputer Lokal** (Bash + `curl` + `jq`/`python`) | Orchestrator StackScript + Linode API v4 (`deploy` Zero-LISH, `create`, `stackscript-sync`, `watch-boot`, & fallback Rescue) |
+| [`scripts/stackscript-bootstrap.sh`](scripts/stackscript-bootstrap.sh) | **Linode StackScript** (Disk A sementara Debian 12) | Stage 1 otomatis: partisi MBR + Debian + GRUB di Disk B + tanam `linud-stage2.service` (auto-patch Intel NIC) |
 | [`scripts/rescue-prepare-debian.sh`](scripts/rescue-prepare-debian.sh) | **Linode Rescue Mode** (Finnix) | Membuat partisi MBR `/dev/sdc1`, install Debian 12 minimal + GRUB MBR |
-| [`scripts/install-windows.sh`](scripts/install-windows.sh) | **VPS Debian Biasa** (`Direct Disk`) | Download `reinstall.sh` dan menyiapkan instalasi Windows 11 Pro |
+| [`scripts/install-windows.sh`](scripts/install-windows.sh) | **VPS Debian Biasa** (`Direct Disk`) | Download & auto-patch `reinstall.sh` (Intel NIC `e1000`) lalu menyiapkan instalasi Windows |
 | [`scripts/fix-intel-nic-and-retry.sh`](scripts/fix-intel-nic-and-retry.sh) | **Alpine Installer** (saat error `add_driver_intel_nic`) | Skip `add_driver_intel_nic` di `/trans.sh` dan jalankan ulang `sudo -n /trans.sh` |
 
 ---
@@ -400,4 +401,6 @@ lalu otomatis me-reboot VPS untuk masuk ke **Windows Setup**.
 | `Unknown bootloader type.` saat run `reinstall.sh` | Disk default Linode tanpa partisi & tanpa GRUB MBR | Ikuti **Tahap 1 – Tahap 4** untuk pakai `raw` disk `/dev/sda` + `Direct Disk` + GRUB MBR |
 | `***** ERROR *****` di `ADD DRIVERS: INTEL NIC` | Scraping halaman Intel `727998.html` gagal, padahal driver `e1000` sudah ada di `install.wim` | Ikuti **Tahap 6** untuk skip `add_driver_intel_nic` dan ulangi `sudo -n /trans.sh` |
 | `sudo: invalid option -- 'S'` di Alpine Installer | `sudo` di Alpine adalah `doas-sudo-shim` | Gunakan `sudo -n <perintah>` |
-| Glish tampil *"Please power on your Linode to use Glish"* | Reboot dari Alpine membuat instance Linode berhenti di status Offline | Klik **Power On** di panel Linode lalu buka kembali tab **Glish** |
+| Glish tampil *"Please power on your Linode to use Glish"* | Reboot dari Alpine membuat instance Linode berhenti di status Offline | Klik **Power On** di panel Linode (atau pakai `linud-api.sh watch-boot`) lalu buka kembali tab **Glish** |
+| Stage 1 `deploy` timeout & instance belum `offline` | `debootstrap` / `grub-install` gagal di Disk A (StackScript sengaja tidak `poweroff`) | Login SSH/LISH ke Disk A dan periksa `/var/log/linud-bootstrap.log` |
+| Stage 2 tidak otomatis reboot ke Alpine | `reinstall.sh` gagal di Disk B (service otomatis dinonaktifkan agar tidak boot-loop) | Login SSH/LISH ke Disk B dan periksa `/var/log/linud-stage2.log` |

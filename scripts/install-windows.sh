@@ -24,6 +24,24 @@ echo ">>> Mengunduh reinstall.sh dari bin456789/reinstall..."
 cd /root
 curl -fsSLO https://raw.githubusercontent.com/bin456789/reinstall/main/reinstall.sh
 
+# Auto-patch Intel NIC e1000 (0x8086:0x100e) agar tidak gagal scrape Intel di Alpine Installer
+is_intel_e1000=0
+for dev_dir in /sys/class/net/e*/device; do
+    [ -r "$dev_dir/vendor" ] && [ -r "$dev_dir/device" ] || continue
+    v="$(cat "$dev_dir/vendor" 2>/dev/null || true)"
+    d="$(cat "$dev_dir/device" 2>/dev/null || true)"
+    case "$v:$d" in
+        *8086*:*100e*|*8086*:*100E*) is_intel_e1000=1 ;;
+    esac
+done
+if [ "$is_intel_e1000" -eq 1 ] && grep -q 'chmod a+x \$initrd_dir/trans.sh' /root/reinstall.sh; then
+    echo ">>> Terdeteksi NIC Intel e1000 (0x8086:0x100e). Menerapkan auto-patch ke reinstall.sh..."
+    sed -i '/chmod a+x \$initrd_dir\/trans.sh/a\    sed -i "s/^[[:space:]]*add_driver_intel_nic$/            : # skip add_driver_intel_nic (auto-patched by linud)/" "\$initrd_dir/trans.sh"' /root/reinstall.sh
+    if grep -q 'auto-patched by linud' /root/reinstall.sh; then
+        echo ">>> Auto-patch Intel NIC berhasil diterapkan."
+    fi
+fi
+
 echo ">>> Menyiapkan instalasi $WINDOWS_IMAGE ($WINDOWS_LANG)..."
 reinstall_args=(
     windows

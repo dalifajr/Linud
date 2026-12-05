@@ -1,21 +1,24 @@
 #!/usr/bin/env bash
-# Linode API v4 Orchestrator untuk proyek Linud
-# Mengotomatiskan konfigurasi Disk RAW, Profile Direct Disk (Full Virtualization),
-# Rescue Mode, Boot Direct Disk, Auto Power On setelah Alpine reboot, dan orkestrasi SSH.
+# Linode API v4 + StackScript Orchestrator untuk proyek Linud
+# Mendukung dua mode kerja:
+#   1. Zero-LISH Dual-Disk + StackScript (Direkomendasikan):
+#      - stackscript-sync : Sinkronkan scripts/stackscript-bootstrap.sh ke akun Linode
+#      - deploy           : 1-perintah deploy Windows ke VPS yang ada (tanpa Weblish/Rescue)
+#      - create           : 1-perintah buat VPS Linode baru + langsung install Windows
+#   2. Rescue Mode API (Cadangan / Manual Control):
+#      - prepare-linode, boot-direct, watch-boot, auto-install
 #
 # Penggunaan cepat:
 #   export LINODE_TOKEN="your_personal_access_token"
-#   ./scripts/linud-api.sh list
-#   ./scripts/linud-api.sh prepare-linode --id 12345678
-#   ./scripts/linud-api.sh boot-direct --id 12345678
-#   ./scripts/linud-api.sh watch-boot --id 12345678
-#   ./scripts/linud-api.sh auto-install --id 12345678 --image "Windows 11 Pro"
+#   bash scripts/linud-api.sh list
+#   bash scripts/linud-api.sh deploy --id 12345678 --image "Windows 11 Pro"
+#   bash scripts/linud-api.sh create --region ap-south --type g6-standard-2 --label win11
 
 set -euo pipefail
 
 LINODE_API_BASE="${LINODE_API_BASE:-https://api.linode.com/v4}"
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
+STACKSCRIPT_FILE="$SCRIPT_DIR/stackscript-bootstrap.sh"
 
 # === WARNA ANSI ===
 if [ -t 1 ]; then
@@ -42,11 +45,18 @@ ASSUME_YES=0
 LINODE_ID=""
 DISK_LABEL="windows"
 CONFIG_LABEL="Direct Disk (Windows)"
+BOOTSTRAP_CONFIG_LABEL="Linud Bootstrap Stage (Temp)"
+BOOTSTRAP_IMAGE="linode/debian12"
+STACKSCRIPT_LABEL="Linud Auto-Bootstrap (Windows/Linux)"
+STACKSCRIPT_ID=""
 CONFIG_ID=""
 POLL_INTERVAL=10
 POLL_TIMEOUT=1800
+STAGE1_TIMEOUT=1200
+MAX_BOOTS=1
+IS_FRESH_INSTANCE=0
 
-# Parameter auto-install
+# Parameter OS & Create Instance
 WIN_IMAGE="Windows 11 Pro"
 WIN_LANG="en-us"
 WIN_USER="administrator"
@@ -55,8 +65,13 @@ ROOT_PASS=""
 RDP_PORT=3389
 SSH_PORT=22
 ALLOW_PING=1
+DEBIAN_MIRROR="http://deb.debian.org/debian"
 SKIP_PREPARE=0
-TARGET_DISK_RESCUE="/dev/sdc"
+TARGET_DISK_RESCUE="auto"
+
+CREATE_REGION=""
+CREATE_TYPE=""
+CREATE_LABEL=""
 
 JSON_BACKEND=""
 PY_BIN=""
@@ -91,7 +106,7 @@ check_base_deps() {
     detect_json_backend
 }
 
-# === VALIDASI INPUT ===
+# === VALIDASI INPUT & SECRET ===
 validate_uint() {
     case "$1" in
         ''|*[!0-9]*) return 1 ;;
@@ -118,6 +133,31 @@ read_secret() {
     printf -v "$var_name" '%s' "$val"
 }
 
+generate_strong_password() {
+    if [ "$JSON_BACKEND" = "python" ]; then
+        "$PY_BIN" -c '
+import secrets, string
+alphabet = string.ascii_letters + string.digits + "@#%+=-"
+# Pastikan memenuhi kompleksitas password root Linode
+req = [
+    secrets.choice(string.ascii_uppercase),
+    secrets.choice(string.ascii_lowercase),
+    secrets.choice(string.digits),
+    secrets.choice("@#%+=-"),
+]
+rest = [secrets.choice(alphabet) for _ in range(14)]
+pwd = req + rest
+secrets.SystemRandom().shuffle(pwd)
+print("".join(pwd))
+'
+    else
+        # Fallback POSIX/urandom dengan jaminan karakter huruf besar, kecil, angka, simbol
+        local rand_part
+        rand_part=$(LC_ALL=C tr -dc 'A-Za-z0-9' </dev/urandom 2>/dev/null | head -c 14 || date +%s%N)
+        printf 'Ln9@%s' "$rand_part"
+    fi
+}
+
 ensure_token() {
     if [ -n "${LINODE_TOKEN:-}" ]; then
         return 0
@@ -125,10 +165,6 @@ ensure_token() {
     if [ "$DRY_RUN" = "1" ]; then
         msg_warn "LINODE_TOKEN tidak diset; menjalankan --dry-run dalam mode simulasi offline."
         return 0
-    fi
-    if [ ! -t 0 ]; then
-        msg_err "LINODE_TOKEN belum diset pada environment (non-interactive shell)."
-        return 1
     fi
     read_secret "Masukkan Linode Personal Access Token (LINODE_TOKEN): " LINODE_TOKEN
     if [ -z "${LINODE_TOKEN:-}" ]; then
@@ -161,7 +197,10 @@ import json, sys
 try:
     d = json.load(sys.stdin)
     errs = d.get("errors") or []
-    print("; ".join(f"{e.get(\"field\", \"api\")}: {e.get(\"reason\", \"unknown\")}" for e in errs))
+    parts = []
+    for e in errs:
+        parts.append(str(e.get("field", "api")) + ": " + str(e.get("reason", "unknown")))
+    print("; ".join(parts))
 except Exception:
     pass
 ' 2>/dev/null || true
@@ -208,7 +247,14 @@ d = json.load(sys.stdin)
 for item in d.get("data", []):
     ipv4 = (item.get("ipv4") or ["-"])[0]
     disk = (item.get("specs") or {}).get("disk", "-")
-    print(f"{item.get(\"id\")}\t{item.get(\"label\")}\t{item.get(\"status\")}\t{item.get(\"region\")}\t{disk}MiB\t{ipv4}")
+    print("\t".join([
+        str(item.get("id", "")),
+        str(item.get("label", "")),
+        str(item.get("status", "")),
+        str(item.get("region", "")),
+        str(disk) + "MiB",
+        str(ipv4),
+    ]))
 '
     fi
 }
@@ -221,7 +267,13 @@ json_format_disks_table() {
 import json, sys
 d = json.load(sys.stdin)
 for item in d.get("data", []):
-    print(f"{item.get(\"id\")}\t{item.get(\"label\")}\t{item.get(\"filesystem\")}\t{item.get(\"size\")}MiB\t{item.get(\"status\")}")
+    print("\t".join([
+        str(item.get("id", "")),
+        str(item.get("label", "")),
+        str(item.get("filesystem", "")),
+        str(item.get("size", "")) + "MiB",
+        str(item.get("status", "")),
+    ]))
 '
     fi
 }
@@ -249,7 +301,14 @@ import json, sys
 d = json.load(sys.stdin)
 for item in d.get("data", []):
     sda = ((item.get("devices") or {}).get("sda") or {}).get("disk_id", "-")
-    print(f"{item.get(\"id\")}\t{item.get(\"label\")}\t{item.get(\"kernel\")}\t{item.get(\"virt_mode\")}\t{item.get(\"root_device\")}\tsda:{sda}")
+    print("\t".join([
+        str(item.get("id", "")),
+        str(item.get("label", "")),
+        str(item.get("kernel", "")),
+        str(item.get("virt_mode", "")),
+        str(item.get("root_device", "")),
+        "sda:" + str(sda),
+    ]))
 '
     fi
 }
@@ -275,6 +334,118 @@ if chosen is not None:
     fi
 }
 
+json_find_config_ids_by_label() {
+    local target_label="$1"
+    if [ "$JSON_BACKEND" = "jq" ]; then
+        jq -r --arg lbl "$target_label" '.data[]? | select(.label == $lbl) | .id'
+    else
+        "$PY_BIN" -c '
+import json, sys
+d = json.load(sys.stdin)
+lbl = sys.argv[1]
+for c in d.get("data", []):
+    if c.get("label") == lbl and "id" in c:
+        print(c["id"])
+' "$target_label"
+    fi
+}
+
+json_find_stackscript_id_by_label() {
+    local target_label="$1"
+    if [ "$JSON_BACKEND" = "jq" ]; then
+        jq -r --arg lbl "$target_label" '[.data[]? | select(.label == $lbl) | .id][0] // empty'
+    else
+        "$PY_BIN" -c '
+import json, sys
+d = json.load(sys.stdin)
+lbl = sys.argv[1]
+for s in d.get("data", []):
+    if s.get("label") == lbl and "id" in s:
+        print(s["id"])
+        break
+' "$target_label"
+    fi
+}
+
+json_format_regions_brief() {
+    if [ "$JSON_BACKEND" = "jq" ]; then
+        jq -r '.data[]? | select(.status == "ok") | "\(.id)\t\(.label // .country)"' | head -n 25
+    else
+        "$PY_BIN" -c '
+import json, sys
+d = json.load(sys.stdin)
+count = 0
+for r in d.get("data", []):
+    if r.get("status") == "ok":
+        rid = str(r.get("id", ""))
+        rlbl = str(r.get("label") or r.get("country", ""))
+        print(rid + "\t" + rlbl)
+        count += 1
+        if count >= 25:
+            break
+'
+    fi
+}
+
+json_format_types_brief() {
+    if [ "$JSON_BACKEND" = "jq" ]; then
+        jq -r '.data[]? | select(.class == "nanode" or .class == "standard" or .class == "dedicated") | select(.disk >= 25600) | "\(.id)\t\(.label)\tRAM:\(.memory)MiB\tDisk:\(.disk)MiB\t$\(.price.monthly)/mo"' | head -n 20
+    else
+        "$PY_BIN" -c '
+import json, sys
+d = json.load(sys.stdin)
+count = 0
+for t in d.get("data", []):
+    if t.get("class") in ("nanode", "standard", "dedicated") and int(t.get("disk", 0)) >= 25600:
+        price = (t.get("price") or {}).get("monthly", "?")
+        print("\t".join([
+            str(t.get("id", "")),
+            str(t.get("label", "")),
+            "RAM:" + str(t.get("memory", "")) + "MiB",
+            "Disk:" + str(t.get("disk", "")) + "MiB",
+            "$" + str(price) + "/mo",
+        ]))
+        count += 1
+        if count >= 20:
+            break
+'
+    fi
+}
+
+# === JSON PAYLOAD BUILDERS ===
+json_build_stackscript_payload() {
+    local label="$1"
+    local script_file="$2"
+    local image="$3"
+    local rev_note="Synced by linud-api.sh"
+    local desc="Linud Zero-LISH Dual-Disk Bootstrap (Stage 1: MBR Debian + GRUB + Stage 2 auto-reinstall)"
+
+    # Baca isi script via stdin agar aman lintas OS (Linux/macOS/WSL/Git Bash + Windows python.exe)
+    if [ "$JSON_BACKEND" = "jq" ]; then
+        jq -Rs \
+            --arg label "$label" \
+            --arg desc "$desc" \
+            --arg image "$image" \
+            --arg rev "$rev_note" \
+            '{label: $label, description: $desc, images: [$image], is_public: false, rev_note: $rev, script: .}' \
+            < "$script_file"
+    else
+        "$PY_BIN" -c '
+import json, sys
+script_content = sys.stdin.read()
+payload = {
+    "label": sys.argv[1],
+    "description": sys.argv[2],
+    "images": [sys.argv[3]],
+    "is_public": False,
+    "rev_note": sys.argv[4],
+    "script": script_content,
+}
+print(json.dumps(payload))
+' "$label" "$desc" "$image" "$rev_note" < "$script_file"
+    fi
+}
+
 json_build_disk_payload() {
     local label="$1"
     local size_mib="$2"
@@ -286,6 +457,130 @@ json_build_disk_payload() {
 import json, sys
 print(json.dumps({"label": sys.argv[1], "filesystem": "raw", "size": int(sys.argv[2])}))
 ' "$label" "$size_mib"
+    fi
+}
+
+json_build_bootstrap_disk_payload() {
+    local label="$1"
+    local size_mib="$2"
+    local image="$3"
+    local ss_id="$4"
+    local root_pass="$5"
+    local win_image="$6"
+    local win_lang="$7"
+    local win_user="$8"
+    local win_pass="$9"
+    local rdp_port="${10}"
+    local ssh_port="${11}"
+    local allow_ping="${12}"
+    local mirror="${13}"
+
+    if [ "$JSON_BACKEND" = "jq" ]; then
+        jq -n \
+            --arg label "$label" \
+            --argjson size "$size_mib" \
+            --arg image "$image" \
+            --argjson ss_id "$ss_id" \
+            --arg root_pass "$root_pass" \
+            --arg win_image "$win_image" \
+            --arg win_lang "$win_lang" \
+            --arg win_user "$win_user" \
+            --arg win_pass "$win_pass" \
+            --arg rdp_port "$rdp_port" \
+            --arg ssh_port "$ssh_port" \
+            --arg allow_ping "$allow_ping" \
+            --arg mirror "$mirror" '
+        {
+            label: $label,
+            size: $size,
+            image: $image,
+            root_pass: $root_pass,
+            stackscript_id: $ss_id,
+            stackscript_data: {
+                win_image: $win_image,
+                win_lang: $win_lang,
+                win_user: $win_user,
+                win_pass: $win_pass,
+                rdp_port: $rdp_port,
+                ssh_port: $ssh_port,
+                allow_ping: $allow_ping,
+                root_pass: $root_pass,
+                debian_mirror: $mirror
+            }
+        }'
+    else
+        "$PY_BIN" -c '
+import json, sys
+print(json.dumps({
+    "label": sys.argv[1],
+    "size": int(sys.argv[2]),
+    "image": sys.argv[3],
+    "root_pass": sys.argv[5],
+    "stackscript_id": int(sys.argv[4]),
+    "stackscript_data": {
+        "win_image": sys.argv[6],
+        "win_lang": sys.argv[7],
+        "win_user": sys.argv[8],
+        "win_pass": sys.argv[9],
+        "rdp_port": str(sys.argv[10]),
+        "ssh_port": str(sys.argv[11]),
+        "allow_ping": str(sys.argv[12]),
+        "root_pass": sys.argv[5],
+        "debian_mirror": sys.argv[13],
+    },
+}))
+' "$label" "$size_mib" "$image" "$ss_id" "$root_pass" "$win_image" "$win_lang" "$win_user" "$win_pass" "$rdp_port" "$ssh_port" "$allow_ping" "$mirror"
+    fi
+}
+
+json_build_bootstrap_config_payload() {
+    local label="$1"
+    local disk_a_id="$2"
+    local disk_b_id="$3"
+    if [ "$JSON_BACKEND" = "jq" ]; then
+        jq -n --arg label "$label" --argjson da "$disk_a_id" --argjson db "$disk_b_id" '
+        {
+            label: $label,
+            kernel: "linode/grub2",
+            virt_mode: "fullvirt",
+            root_device: "/dev/sda",
+            helpers: {
+                updatedb_disabled: true,
+                distro: true,
+                modules_dep: true,
+                network: true,
+                devtmpfs_automount: true
+            },
+            devices: {
+                sda: { disk_id: $da },
+                sdb: { disk_id: $db },
+                sdc: null,
+                sdd: null
+            }
+        }'
+    else
+        "$PY_BIN" -c '
+import json, sys
+print(json.dumps({
+    "label": sys.argv[1],
+    "kernel": "linode/grub2",
+    "virt_mode": "fullvirt",
+    "root_device": "/dev/sda",
+    "helpers": {
+        "updatedb_disabled": True,
+        "distro": True,
+        "modules_dep": True,
+        "network": True,
+        "devtmpfs_automount": True
+    },
+    "devices": {
+        "sda": {"disk_id": int(sys.argv[2])},
+        "sdb": {"disk_id": int(sys.argv[3])},
+        "sdc": None,
+        "sdd": None
+    }
+}))
+' "$label" "$disk_a_id" "$disk_b_id"
     fi
 }
 
@@ -363,25 +658,103 @@ print(json.dumps({"config_id": int(sys.argv[1])}))
     fi
 }
 
+json_build_resize_payload() {
+    local size_mib="$1"
+    if [ "$JSON_BACKEND" = "jq" ]; then
+        jq -n --argjson size "$size_mib" '{size: $size}'
+    else
+        "$PY_BIN" -c '
+import json, sys
+print(json.dumps({"size": int(sys.argv[1])}))
+' "$size_mib"
+    fi
+}
+
+json_build_create_instance_payload() {
+    local region="$1"
+    local type_id="$2"
+    local label="$3"
+    if [ "$JSON_BACKEND" = "jq" ]; then
+        if [ -n "$label" ]; then
+            jq -n --arg region "$region" --arg type "$type_id" --arg label "$label" \
+                '{region: $region, type: $type, label: $label, booted: false}'
+        else
+            jq -n --arg region "$region" --arg type "$type_id" \
+                '{region: $region, type: $type, booted: false}'
+        fi
+    else
+        "$PY_BIN" -c '
+import json, sys
+p = {"region": sys.argv[1], "type": sys.argv[2], "booted": False}
+if sys.argv[3]:
+    p["label"] = sys.argv[3]
+print(json.dumps(p))
+' "$region" "$type_id" "$label"
+    fi
+}
+
+redact_payload_for_display() {
+    local payload="$1"
+    if [ "$JSON_BACKEND" = "jq" ]; then
+        printf "%s" "$payload" | jq -c '
+            if has("root_pass") then .root_pass = "***" else . end
+            | if has("script") then .script = "<stackscript-bootstrap.sh: " + ((.script | length) | tostring) + " bytes>" else . end
+            | if (.stackscript_data? | type) == "object" then
+                .stackscript_data |= (
+                    (if has("win_pass") then .win_pass = "***" else . end)
+                    | (if has("root_pass") then .root_pass = "***" else . end)
+                )
+              else . end
+        ' 2>/dev/null || printf "%s" "$payload"
+    else
+        printf "%s" "$payload" | "$PY_BIN" -c '
+import json, sys
+try:
+    d = json.load(sys.stdin)
+    if "root_pass" in d:
+        d["root_pass"] = "***"
+    if "script" in d and isinstance(d["script"], str):
+        slen = len(d["script"])
+        d["script"] = "<stackscript-bootstrap.sh: " + str(slen) + " bytes>"
+    sd = d.get("stackscript_data")
+    if isinstance(sd, dict):
+        if "win_pass" in sd:
+            sd["win_pass"] = "***"
+        if "root_pass" in sd:
+            sd["root_pass"] = "***"
+    print(json.dumps(d))
+except Exception:
+    print("<redacted-json>")
+' 2>/dev/null || printf "<redacted-json>"
+    fi
+}
+
 # === HTTP CLIENT ===
 api_call() {
     local method="$1"
     local path="$2"
     local body="${3:-}"
+    local extra_header="${4:-}"
     local url="${LINODE_API_BASE}${path}"
 
     if [ "$DRY_RUN" = "1" ] && [ "$method" != "GET" ]; then
         printf "%s[DRY-RUN]%s %s %s\n" "$C_CYAN" "$C_RESET" "$method" "$url" >&2
-        if [ -n "$body" ]; then
-            printf "          Payload: %s\n" "$body" >&2
+        if [ -n "$extra_header" ]; then
+            printf "          Header : %s\n" "$extra_header" >&2
         fi
-        printf '{"id": 99999999, "status": "ready"}\n'
+        if [ -n "$body" ]; then
+            printf "          Payload: %s\n" "$(redact_payload_for_display "$body")" >&2
+        fi
+        printf '{"id": 99999999, "status": "ready", "specs": {"disk": 51200}, "ipv4": ["203.0.113.10"]}\n'
         return 0
     fi
 
     if [ "$DRY_RUN" = "1" ] && [ -z "${LINODE_TOKEN:-}" ]; then
         printf "%s[DRY-RUN]%s %s %s (offline simulation)\n" "$C_CYAN" "$C_RESET" "$method" "$url" >&2
-        printf '{}\n'
+        if [ -n "$extra_header" ]; then
+            printf "          Header : %s\n" "$extra_header" >&2
+        fi
+        printf '{"data": []}\n'
         return 0
     fi
 
@@ -392,6 +765,9 @@ api_call() {
         -H "Accept: application/json"
         -w $'\n%{http_code}'
     )
+    if [ -n "$extra_header" ]; then
+        curl_args+=(-H "$extra_header")
+    fi
     if [ -n "$body" ]; then
         curl_args+=(-H "Content-Type: application/json" -d "$body")
     fi
@@ -421,7 +797,7 @@ wait_instance_status() {
     local target="$2"
     local timeout="${3:-300}"
     if [ "$DRY_RUN" = "1" ]; then
-        msg_info "[DRY-RUN] Menunggu instance #$id berstatus '$target'."
+        msg_info "[DRY-RUN] Menunggu instance #$id berstatus '$target' (timeout ${timeout}s)."
         return 0
     fi
     local elapsed=0
@@ -482,6 +858,27 @@ wait_disks_cleared() {
     return 1
 }
 
+wait_disk_deleted() {
+    local id="$1"
+    local target_disk_id="$2"
+    local timeout="${3:-180}"
+    if [ "$DRY_RUN" = "1" ]; then
+        return 0
+    fi
+    local elapsed=0
+    local ids=""
+    while [ "$elapsed" -le "$timeout" ]; do
+        ids=$(api_call GET "/linode/instances/$id/disks" | json_disk_ids || true)
+        if ! printf "%s\n" "$ids" | grep -qx "$target_disk_id"; then
+            return 0
+        fi
+        sleep 3
+        elapsed=$((elapsed + 3))
+    done
+    msg_err "Timeout menunggu disk #$target_disk_id terhapus."
+    return 1
+}
+
 # === HELPER INSTANCE & CONFIG ===
 select_linode_id_interactive() {
     cmd_list
@@ -529,6 +926,45 @@ resolve_direct_disk_config() {
     printf "%s" "$found_id"
 }
 
+# === SUBCOMMAND: STACKSCRIPT-SYNC ===
+sync_stackscript_internal() {
+    if [ ! -f "$STACKSCRIPT_FILE" ]; then
+        msg_err "File StackScript tidak ditemukan: $STACKSCRIPT_FILE"
+        return 1
+    fi
+
+    local payload existing_id="" resp=""
+    payload=$(json_build_stackscript_payload "$STACKSCRIPT_LABEL" "$STACKSCRIPT_FILE" "$BOOTSTRAP_IMAGE")
+
+    if [ "$DRY_RUN" != "1" ] || [ -n "${LINODE_TOKEN:-}" ]; then
+        local list_json
+        list_json=$(api_call GET "/linode/stackscripts?page_size=100" "" 'X-Filter: {"mine": true}')
+        existing_id=$(printf "%s" "$list_json" | json_find_stackscript_id_by_label "$STACKSCRIPT_LABEL" || true)
+    fi
+
+    if [ -n "$existing_id" ]; then
+        msg_info "Memperbarui StackScript '$STACKSCRIPT_LABEL' (#$existing_id)..."
+        resp=$(api_call PUT "/linode/stackscripts/$existing_id" "$payload")
+        STACKSCRIPT_ID="$existing_id"
+    else
+        msg_info "Membuat StackScript privat baru '$STACKSCRIPT_LABEL'..."
+        resp=$(api_call POST "/linode/stackscripts" "$payload")
+        STACKSCRIPT_ID=$(printf "%s" "$resp" | json_field "id")
+    fi
+
+    if ! validate_uint "$STACKSCRIPT_ID"; then
+        msg_err "Gagal mendapatkan StackScript ID dari respons Linode API."
+        return 1
+    fi
+    msg_ok "StackScript siap digunakan: #$STACKSCRIPT_ID ($STACKSCRIPT_LABEL)"
+}
+
+cmd_stackscript_sync() {
+    check_base_deps
+    ensure_token
+    sync_stackscript_internal
+}
+
 # === SUBCOMMAND: LIST ===
 cmd_list() {
     check_base_deps
@@ -550,8 +986,8 @@ cmd_list() {
 # === SUBCOMMAND: INSPECT ===
 cmd_inspect() {
     check_base_deps
-    require_linode_id
     ensure_token
+    require_linode_id
 
     if [ "$DRY_RUN" = "1" ] && [ -z "${LINODE_TOKEN:-}" ]; then
         api_call GET "/linode/instances/$LINODE_ID" >/dev/null
@@ -575,20 +1011,310 @@ cmd_inspect() {
 
     printf "\n%s[Disks]%s\n" "$C_BOLD" "$C_RESET"
     printf "%s" "$disks" | json_format_disks_table | while IFS=$'\t' read -r did dlabel dfs dsize dstat; do
-        printf "  #%s | %-18s | fs=%-6s | %-10s | %s\n" "$did" "$dlabel" "$dfs" "$dsize" "$dstat"
+        printf "  #%s | %-20s | fs=%-6s | %-10s | %s\n" "$did" "$dlabel" "$dfs" "$dsize" "$dstat"
     done
 
     printf "\n%s[Configuration Profiles]%s\n" "$C_BOLD" "$C_RESET"
     printf "%s" "$configs" | json_format_configs_table | while IFS=$'\t' read -r cid clabel ckern cvirt croot csda; do
-        printf "  #%s | %-24s | kernel=%-18s | virt=%-8s | root=%-8s | %s\n" "$cid" "$clabel" "$ckern" "$cvirt" "$croot" "$csda"
+        printf "  #%s | %-28s | kernel=%-18s | virt=%-8s | root=%-8s | %s\n" "$cid" "$clabel" "$ckern" "$cvirt" "$croot" "$csda"
     done
 }
 
-# === SUBCOMMAND: PREPARE-LINODE (TAHAP 1 & 2) ===
+# === SUBCOMMAND: DEPLOY (ZERO-LISH DUAL-DISK + STACKSCRIPT + API) ===
+cmd_deploy() {
+    check_base_deps
+    ensure_token
+    require_linode_id
+
+    if ! validate_port "$RDP_PORT" || ! validate_port "$SSH_PORT"; then
+        msg_err "Port RDP ($RDP_PORT) atau SSH ($SSH_PORT) tidak valid (1-65535)."
+        return 1
+    fi
+
+    if [ -z "$WIN_PASS" ]; then
+        if [ "$DRY_RUN" = "1" ]; then
+            WIN_PASS="DryRunWinPass123!"
+        else
+            read_secret "Masukkan password Administrator Windows (juga dipakai SSH Alpine): " WIN_PASS
+            [ -z "$WIN_PASS" ] && { msg_err "Password Windows wajib diisi."; return 1; }
+        fi
+    fi
+
+    if [ -z "$ROOT_PASS" ]; then
+        ROOT_PASS=$(generate_strong_password)
+        msg_info "Password root sementara untuk bootstrap Debian dibuat otomatis."
+    fi
+
+    # 1. Sinkronkan StackScript jika --stackscript-id belum diberikan
+    if [ -z "$STACKSCRIPT_ID" ]; then
+        sync_stackscript_internal
+    elif ! validate_uint "$STACKSCRIPT_ID"; then
+        msg_err "--stackscript-id harus berupa angka."
+        return 1
+    fi
+
+    # 2. Ambil info instance, disk, config, dan ukuran minimal image Debian 12
+    local inst_label="" inst_status="" max_disk="" inst_ip=""
+    local disk_ids="" existing_direct_cfg="" old_bootstrap_cfgs="" img_min_size=1500
+
+    if [ "$DRY_RUN" = "1" ] && [ -z "${LINODE_TOKEN:-}" ]; then
+        inst_label="${CREATE_LABEL:-simulasi-vps}"
+        inst_status="offline"
+        max_disk="51200"
+        inst_ip="203.0.113.10"
+        if [ "$IS_FRESH_INSTANCE" = "0" ]; then
+            inst_status="running"
+            disk_ids="11111111"
+        fi
+    else
+        local inst disks configs img_json fetched_img_sz
+        inst=$(api_call GET "/linode/instances/$LINODE_ID")
+        inst_label=$(printf "%s" "$inst" | json_field "label")
+        inst_status=$(printf "%s" "$inst" | json_field "status")
+        max_disk=$(printf "%s" "$inst" | json_field "specs.disk")
+        inst_ip=$(printf "%s" "$inst" | json_field "ipv4.0")
+
+        disks=$(api_call GET "/linode/instances/$LINODE_ID/disks")
+        disk_ids=$(printf "%s" "$disks" | json_disk_ids || true)
+
+        configs=$(api_call GET "/linode/instances/$LINODE_ID/configs")
+        existing_direct_cfg=$(printf "%s" "$configs" | json_find_direct_disk_config_id || true)
+        old_bootstrap_cfgs=$(printf "%s" "$configs" | json_find_config_ids_by_label "$BOOTSTRAP_CONFIG_LABEL" || true)
+
+        img_json=$(api_call GET "/images/$BOOTSTRAP_IMAGE" 2>/dev/null || true)
+        fetched_img_sz=$(printf "%s" "$img_json" | json_field "size" 2>/dev/null || true)
+        if validate_uint "$fetched_img_sz" && [ "$fetched_img_sz" -gt 0 ]; then
+            img_min_size="$fetched_img_sz"
+        fi
+    fi
+
+    if ! validate_uint "$max_disk" || [ "$max_disk" -lt 25600 ]; then
+        msg_err "Kapasitas disk instance #$LINODE_ID (${max_disk:-?} MiB) kurang dari batas minimal Windows (25600 MiB / 25 GiB)."
+        return 1
+    fi
+
+    local disk_a_size=$((img_min_size + 2048))
+    [ "$disk_a_size" -lt 4096 ] && disk_a_size=4096
+    local disk_b_size=$((max_disk - disk_a_size))
+    if [ "$disk_b_size" -lt 16384 ]; then
+        msg_err "Sisa kapasitas untuk Disk B ($disk_b_size MiB) terlalu kecil."
+        return 1
+    fi
+
+    printf "\n%s=== RINGKASAN ZERO-LISH DEPLOY (STACKSCRIPT + LINODE API v4) ===%s\n" "$C_CYAN" "$C_RESET"
+    printf "  Instance      : #%s (%s) [%s]\n" "$LINODE_ID" "$inst_label" "$inst_ip"
+    printf "  StackScript   : #%s (%s)\n" "$STACKSCRIPT_ID" "$STACKSCRIPT_LABEL"
+    printf "  Disk A (Temp) : %s MiB (%s + StackScript -> dihapus otomatis pasca Stage 1)\n" "$disk_a_size" "$BOOTSTRAP_IMAGE"
+    printf "  Disk B (Win)  : %s MiB (raw) -> diperluas otomatis ke 100%% (%s MiB)\n" "$disk_b_size" "$max_disk"
+    printf "  Target OS     : %s (%s)\n" "$WIN_IMAGE" "$WIN_LANG"
+    printf "  RDP / User    : %s:%s (user: %s, pass: ********)\n" "$inst_ip" "$RDP_PORT" "$WIN_USER"
+    printf "  Allow Ping    : %s\n\n" "$ALLOW_PING"
+
+    if [ "$IS_FRESH_INSTANCE" != "1" ]; then
+        confirm_destructive "PERINGATAN: SEMUA DISK LAMA pada instance #$LINODE_ID ($inst_label) akan DIHAPUS PERMANEN!" "$LINODE_ID" || {
+            msg_info "Dibatalkan oleh pengguna."
+            return 1
+        }
+    fi
+
+    # [1/9] Pastikan instance offline
+    if [ "$inst_status" != "offline" ]; then
+        msg_info "[1/9] Mematikan instance #$LINODE_ID..."
+        api_call POST "/linode/instances/$LINODE_ID/shutdown" "{}" >/dev/null
+        wait_instance_status "$LINODE_ID" "offline" 300
+        printf "\n" >&2
+    else
+        msg_info "[1/9] Instance #$LINODE_ID sudah offline."
+    fi
+
+    # [2/9] Hapus disk lama & sisa config bootstrap lama
+    msg_info "[2/9] Membersihkan disk lama dan config bootstrap lama..."
+    if [ -n "$old_bootstrap_cfgs" ]; then
+        for cid in $old_bootstrap_cfgs; do
+            [ -z "$cid" ] && continue
+            api_call DELETE "/linode/instances/$LINODE_ID/configs/$cid" >/dev/null || true
+        done
+    fi
+    if [ -n "$disk_ids" ]; then
+        for did in $disk_ids; do
+            [ -z "$did" ] && continue
+            msg_info "  Menghapus disk #$did..."
+            api_call DELETE "/linode/instances/$LINODE_ID/disks/$did" >/dev/null
+        done
+        wait_disks_cleared "$LINODE_ID" 180
+    fi
+
+    # [3/9] Buat Disk A (Debian 12 + StackScript) & Disk B (raw)
+    msg_info "[3/9] Membuat Disk A (Debian 12 + StackScript, ${disk_a_size} MiB) dan Disk B (raw, ${disk_b_size} MiB)..."
+    local disk_a_payload disk_a_resp disk_a_id
+    disk_a_payload=$(json_build_bootstrap_disk_payload \
+        "linud-bootstrap-temp" "$disk_a_size" "$BOOTSTRAP_IMAGE" "$STACKSCRIPT_ID" \
+        "$ROOT_PASS" "$WIN_IMAGE" "$WIN_LANG" "$WIN_USER" "$WIN_PASS" \
+        "$RDP_PORT" "$SSH_PORT" "$ALLOW_PING" "$DEBIAN_MIRROR")
+    disk_a_resp=$(api_call POST "/linode/instances/$LINODE_ID/disks" "$disk_a_payload")
+    disk_a_id=$(printf "%s" "$disk_a_resp" | json_field "id")
+
+    local disk_b_payload disk_b_resp disk_b_id
+    disk_b_payload=$(json_build_disk_payload "$DISK_LABEL" "$disk_b_size")
+    disk_b_resp=$(api_call POST "/linode/instances/$LINODE_ID/disks" "$disk_b_payload")
+    disk_b_id=$(printf "%s" "$disk_b_resp" | json_field "id")
+
+    if ! validate_uint "$disk_a_id" || ! validate_uint "$disk_b_id"; then
+        msg_err "Gagal mendapatkan ID Disk A atau Disk B dari API."
+        return 1
+    fi
+
+    wait_disk_ready "$LINODE_ID" "$disk_a_id" 300
+    wait_disk_ready "$LINODE_ID" "$disk_b_id" 300
+    msg_ok "Disk A (#$disk_a_id) dan Disk B (#$disk_b_id) siap."
+
+    # [4/9] Buat Config 1 (Bootstrap Stage) & Config 2 (Direct Disk Windows)
+    msg_info "[4/9] Membuat Configuration Profile Bootstrap (#1) dan Direct Disk (#2)..."
+    local cfg1_payload cfg1_resp cfg1_id
+    cfg1_payload=$(json_build_bootstrap_config_payload "$BOOTSTRAP_CONFIG_LABEL" "$disk_a_id" "$disk_b_id")
+    cfg1_resp=$(api_call POST "/linode/instances/$LINODE_ID/configs" "$cfg1_payload")
+    cfg1_id=$(printf "%s" "$cfg1_resp" | json_field "id")
+
+    local cfg2_payload cfg2_resp cfg2_id
+    cfg2_payload=$(json_build_config_payload "$CONFIG_LABEL" "$disk_b_id")
+    if [ -n "$existing_direct_cfg" ]; then
+        cfg2_resp=$(api_call PUT "/linode/instances/$LINODE_ID/configs/$existing_direct_cfg" "$cfg2_payload")
+        cfg2_id="$existing_direct_cfg"
+    else
+        cfg2_resp=$(api_call POST "/linode/instances/$LINODE_ID/configs" "$cfg2_payload")
+        cfg2_id=$(printf "%s" "$cfg2_resp" | json_field "id")
+    fi
+
+    if ! validate_uint "$cfg1_id" || ! validate_uint "$cfg2_id"; then
+        msg_err "Gagal membuat Configuration Profile Bootstrap atau Direct Disk."
+        return 1
+    fi
+    msg_ok "Config Bootstrap (#$cfg1_id) dan Config Direct Disk (#$cfg2_id) tersimpan."
+
+    # [5/9] Boot Config 1 (StackScript Stage 1 berjalan otomatis)
+    msg_info "[5/9] Mem-boot Config Bootstrap (#$cfg1_id) — StackScript Stage 1 akan berjalan otomatis..."
+    api_call POST "/linode/instances/$LINODE_ID/boot" "$(json_build_boot_payload "$cfg1_id")" >/dev/null
+    wait_instance_status "$LINODE_ID" "running" 300
+    printf "\n" >&2
+
+    # [6/9] Tunggu StackScript selesai & mematikan VPS (poweroff -> offline)
+    msg_info "[6/9] Menunggu StackScript selesai menyiapkan MBR + Debian + GRUB + Stage-2 di Disk B..."
+    msg_info "      (Biasanya 3-7 menit; instance otomatis poweroff saat selesai. Log di VPS: /var/log/linud-bootstrap.log)"
+    [ "$DRY_RUN" = "1" ] || sleep 15
+    if ! wait_instance_status "$LINODE_ID" "offline" "$STAGE1_TIMEOUT"; then
+        msg_err "Stage 1 belum mematikan instance dalam ${STAGE1_TIMEOUT}s. Disk A (#$disk_a_id) sengaja TIDAK dihapus agar Anda bisa mengecek /var/log/linud-bootstrap.log via SSH/LISH."
+        return 1
+    fi
+    printf "\n" >&2
+    msg_ok "StackScript Stage 1 selesai! Instance sudah offline dengan bersih."
+
+    # [7/9] Hapus Config 1 & Disk A (4 GiB temp)
+    msg_info "[7/9] Menghapus Config Bootstrap (#$cfg1_id) dan Disk A sementara (#$disk_a_id)..."
+    api_call DELETE "/linode/instances/$LINODE_ID/configs/$cfg1_id" >/dev/null
+    api_call DELETE "/linode/instances/$LINODE_ID/disks/$disk_a_id" >/dev/null
+    wait_disk_deleted "$LINODE_ID" "$disk_a_id" 180
+    msg_ok "Disk A sementara terhapus."
+
+    # [8/9] Perluas Disk B (raw) ke 100% kapasitas specs.disk
+    msg_info "[8/9] Memperluas Disk B (#$disk_b_id) ke 100% kapasitas (${max_disk} MiB)..."
+    api_call POST "/linode/instances/$LINODE_ID/disks/$disk_b_id/resize" "$(json_build_resize_payload "$max_disk")" >/dev/null
+    wait_disk_ready "$LINODE_ID" "$disk_b_id" 300
+    msg_ok "Disk B (#$disk_b_id) kini berkapasitas penuh ${max_disk} MiB."
+
+    # [9/9] Boot Config 2 (Direct Disk) -> Stage 2 -> Alpine -> watch-boot -> Windows Setup
+    msg_info "[9/9] Mem-boot Config Direct Disk (#$cfg2_id) — Stage 2 akan menjalankan reinstall.sh (auto-patch Intel NIC) lalu masuk Alpine..."
+    CONFIG_ID="$cfg2_id"
+    api_call POST "/linode/instances/$LINODE_ID/boot" "$(json_build_boot_payload "$cfg2_id")" >/dev/null
+    wait_instance_status "$LINODE_ID" "running" 300
+    printf "\n" >&2
+
+    msg_info "Menjalankan pemantauan Auto Power On (watch-boot) untuk transisi pasca-Alpine ke Windows Setup..."
+    [ "$DRY_RUN" = "1" ] || sleep 20
+    cmd_watch_boot
+
+    msg_ok "Zero-LISH Deploy selesai! Pantau Windows Setup di tab Glish (10-20 menit), lalu login RDP ke ${inst_ip}:${RDP_PORT} (user: ${WIN_USER})."
+}
+
+# === SUBCOMMAND: CREATE (1-COMMAND BUAT VPS BARU + DEPLOY WINDOWS) ===
+cmd_create() {
+    check_base_deps
+    ensure_token
+
+    if [ -z "$CREATE_REGION" ]; then
+        if [ -t 0 ]; then
+            if [ "$DRY_RUN" != "1" ] || [ -n "${LINODE_TOKEN:-}" ]; then
+                printf "\n%s=== PILIH REGION LINODE ===%s\n" "$C_CYAN" "$C_RESET"
+                api_call GET "/regions" | json_format_regions_brief | while IFS=$'\t' read -r rid rlbl; do
+                    printf "  %-16s %s\n" "$rid" "$rlbl"
+                done
+            fi
+            printf "Masukkan Region ID [ap-south]: "
+            IFS= read -r CREATE_REGION
+            [ -z "$CREATE_REGION" ] && CREATE_REGION="ap-south"
+        else
+            msg_err "Opsi --region <REGION_ID> wajib diisi pada mode non-interaktif."
+            return 1
+        fi
+    fi
+
+    if [ -z "$CREATE_TYPE" ]; then
+        if [ -t 0 ]; then
+            if [ "$DRY_RUN" != "1" ] || [ -n "${LINODE_TOKEN:-}" ]; then
+                printf "\n%s=== PILIH TIPE / PLAN LINODE (MIN 25 GiB DISK) ===%s\n" "$C_CYAN" "$C_RESET"
+                api_call GET "/linode/types" | json_format_types_brief | while IFS=$'\t' read -r tid tlbl tram tdisk tprice; do
+                    printf "  %-18s %-20s %-12s %-14s %s\n" "$tid" "$tlbl" "$tram" "$tdisk" "$tprice"
+                done
+            fi
+            printf "Masukkan Type ID [g6-standard-2]: "
+            IFS= read -r CREATE_TYPE
+            [ -z "$CREATE_TYPE" ] && CREATE_TYPE="g6-standard-2"
+        else
+            msg_err "Opsi --type <TYPE_ID> wajib diisi pada mode non-interaktif."
+            return 1
+        fi
+    fi
+
+    if [ -z "$CREATE_LABEL" ] && [ -t 0 ] && [ "$ASSUME_YES" != "1" ]; then
+        printf "Label VPS baru [linud-windows]: "
+        IFS= read -r CREATE_LABEL
+        [ -z "$CREATE_LABEL" ] && CREATE_LABEL="linud-windows"
+    fi
+
+    printf "\n%s=== BUAT INSTANCE LINODE BARU ===%s\n" "$C_CYAN" "$C_RESET"
+    printf "  Region : %s\n" "$CREATE_REGION"
+    printf "  Type   : %s\n" "$CREATE_TYPE"
+    printf "  Label  : %s\n\n" "${CREATE_LABEL:-<otomatis>}"
+
+    confirm_destructive "Konfirmasi pembuatan VPS Linode baru (akan ditagih ke akun Linode Anda)?" "YA" || {
+        msg_info "Dibatalkan oleh pengguna."
+        return 1
+    }
+
+    msg_info "Membuat instance Linode kosong (booted=false)..."
+    local create_payload create_resp new_id
+    create_payload=$(json_build_create_instance_payload "$CREATE_REGION" "$CREATE_TYPE" "$CREATE_LABEL")
+    create_resp=$(api_call POST "/linode/instances" "$create_payload")
+    new_id=$(printf "%s" "$create_resp" | json_field "id")
+
+    if ! validate_uint "$new_id"; then
+        msg_err "Gagal mendapatkan ID instance baru dari Linode API."
+        return 1
+    fi
+
+    LINODE_ID="$new_id"
+    IS_FRESH_INSTANCE=1
+    msg_ok "Instance baru dibuat: #$LINODE_ID. Menunggu provisioning selesai (status offline)..."
+    wait_instance_status "$LINODE_ID" "offline" 300
+    printf "\n" >&2
+
+    cmd_deploy
+}
+
+# === SUBCOMMAND: PREPARE-LINODE (CADANGAN: TAHAP 1 & 2 RESCUE MODE) ===
 cmd_prepare_linode() {
     check_base_deps
-    require_linode_id
     ensure_token
+    require_linode_id
 
     local inst_label="" inst_status="" max_disk="" inst_ip=""
     local disk_ids="" existing_direct_cfg=""
@@ -619,7 +1345,7 @@ cmd_prepare_linode() {
         return 1
     fi
 
-    printf "\n%s=== RINGKASAN PREPARE LINODE (TAHAP 1 & 2) ===%s\n" "$C_CYAN" "$C_RESET"
+    printf "\n%s=== RINGKASAN PREPARE LINODE (MODE RESCUE CADANGAN) ===%s\n" "$C_CYAN" "$C_RESET"
     printf "  Instance      : #%s (%s) [%s]\n" "$LINODE_ID" "$inst_label" "$inst_ip"
     printf "  Status Awal   : %s\n" "$inst_status"
     printf "  Disk Baru     : label='%s', filesystem='raw', size=%s MiB\n" "$DISK_LABEL" "$max_disk"
@@ -684,20 +1410,14 @@ cmd_prepare_linode() {
     printf "\n" >&2
 
     msg_ok "Tahap 1 & 2 selesai! Instance #$LINODE_ID ($inst_ip) sekarang berjalan di Rescue Mode."
-    printf "\nLangkah berikutnya:\n"
-    printf "  1. Buka LISH Console (Weblish) untuk instance #%s di panel Linode,\n" "$LINODE_ID"
-    printf "     lalu aktifkan SSH sementara di Finnix:\n"
-    printf "       passwd\n"
-    printf "       sed -i 's/^#*PermitRootLogin.*/PermitRootLogin yes/' /etc/ssh/sshd_config\n"
-    printf "       service ssh start || systemctl start ssh\n"
-    printf "  2. Jalankan Menu 3 di linud.sh (atau gunakan subcommand 'auto-install --skip-prepare').\n\n"
+    printf "\nTip: Gunakan subcommand 'deploy' jika ingin alur otomatis tanpa Weblish/Rescue Mode.\n\n"
 }
 
 # === SUBCOMMAND: BOOT-DIRECT (TAHAP 4) ===
 cmd_boot_direct() {
     check_base_deps
-    require_linode_id
     ensure_token
+    require_linode_id
 
     local target_cfg
     target_cfg=$(resolve_direct_disk_config "$LINODE_ID")
@@ -725,40 +1445,40 @@ cmd_boot_direct() {
 # === SUBCOMMAND: WATCH-BOOT (TAHAP 7 AUTO POWER ON) ===
 cmd_watch_boot() {
     check_base_deps
-    require_linode_id
     ensure_token
+    require_linode_id
 
     local target_cfg
     target_cfg=$(resolve_direct_disk_config "$LINODE_ID")
 
     if [ "$DRY_RUN" = "1" ]; then
-        msg_info "[DRY-RUN] Akan memantau status instance #$LINODE_ID setiap ${POLL_INTERVAL}s (maks ${POLL_TIMEOUT}s)."
+        msg_info "[DRY-RUN] Akan memantau status instance #$LINODE_ID setiap ${POLL_INTERVAL}s (maks ${POLL_TIMEOUT}s, max-boots=${MAX_BOOTS})."
         msg_info "[DRY-RUN] Jika status menjadi 'offline', otomatis memanggil POST /linode/instances/$LINODE_ID/boot dengan config_id=$target_cfg."
         api_call POST "/linode/instances/$LINODE_ID/boot" "$(json_build_boot_payload "$target_cfg")" >/dev/null
         return 0
     fi
 
-    msg_info "Memantau instance #$LINODE_ID setiap ${POLL_INTERVAL}s (timeout ${POLL_TIMEOUT}s)..."
+    msg_info "Memantau instance #$LINODE_ID setiap ${POLL_INTERVAL}s (timeout ${POLL_TIMEOUT}s, max-boots=${MAX_BOOTS})..."
     msg_info "Jika Alpine Installer selesai reboot dan instance berhenti di 'offline', Power On otomatis dijalankan."
 
     local elapsed=0
+    local boots_done=0
     local cur_status=""
-    local saw_non_offline=0
     while [ "$elapsed" -le "$POLL_TIMEOUT" ]; do
         cur_status=$(api_call GET "/linode/instances/$LINODE_ID" | json_field "status")
-        if [ "$cur_status" != "offline" ]; then
-            saw_non_offline=1
-        fi
         if [ "$cur_status" = "offline" ]; then
             printf "\n" >&2
-            msg_warn "Instance #$LINODE_ID terdeteksi OFFLINE (saw_active=$saw_non_offline). Memicu Power On Direct Disk (#$target_cfg)..."
+            boots_done=$((boots_done + 1))
+            msg_warn "Instance #$LINODE_ID terdeteksi OFFLINE (boot #${boots_done}/${MAX_BOOTS}). Memicu Power On Direct Disk (#$target_cfg)..."
             local boot_payload
             boot_payload=$(json_build_boot_payload "$target_cfg")
             api_call POST "/linode/instances/$LINODE_ID/boot" "$boot_payload" >/dev/null
             wait_instance_status "$LINODE_ID" "running" 300
             printf "\n" >&2
-            msg_ok "Windows Setup sekarang sedang berjalan! Pantau melalui tab Glish di LISH Console."
-            return 0
+            if [ "$boots_done" -ge "$MAX_BOOTS" ]; then
+                msg_ok "Windows Setup sekarang sedang berjalan! Pantau melalui tab Glish di LISH Console."
+                return 0
+            fi
         fi
         printf "\r  Status saat ini: %-12s (%ds/%ds)..." "${cur_status:-?}" "$elapsed" "$POLL_TIMEOUT" >&2
         sleep "$POLL_INTERVAL"
@@ -770,7 +1490,7 @@ cmd_watch_boot() {
     return 1
 }
 
-# === HELPER SSH UNTUK AUTO-INSTALL ===
+# === HELPER SSH UNTUK FALLBACK AUTO-INSTALL ===
 wait_ssh_ready() {
     local host="$1"
     local port="$2"
@@ -852,15 +1572,16 @@ upload_and_run_script() {
     fi
 }
 
-# === SUBCOMMAND: AUTO-INSTALL (ORCHESTRATOR END-TO-END) ===
+# === SUBCOMMAND: AUTO-INSTALL (CADANGAN: RESCUE MODE + SSH) ===
 cmd_auto_install() {
     check_base_deps
+    ensure_token
+    require_linode_id
+
     if ! validate_port "$RDP_PORT" || ! validate_port "$SSH_PORT"; then
         msg_err "Port RDP ($RDP_PORT) atau SSH ($SSH_PORT) tidak valid (1-65535)."
         return 1
     fi
-    require_linode_id
-    ensure_token
 
     if [ -z "$ROOT_PASS" ]; then
         if [ "$DRY_RUN" = "1" ]; then
@@ -897,16 +1618,28 @@ cmd_auto_install() {
     fi
     wait_ssh_ready "$inst_ip" 22 root 180
 
+    # Auto-deteksi target disk di Rescue Mode (/dev/sdb atau /dev/sdc) jika diset 'auto'
+    local resolved_rescue_disk="$TARGET_DISK_RESCUE"
+    if [ "$resolved_rescue_disk" = "auto" ]; then
+        if [ "$DRY_RUN" = "1" ]; then
+            resolved_rescue_disk="/dev/sdb"
+        else
+            resolved_rescue_disk=$(run_ssh_cmd root "$inst_ip" 22 "" 'if [ -b /dev/sdb ]; then echo /dev/sdb; elif [ -b /dev/sdc ]; then echo /dev/sdc; else echo /dev/sda; fi')
+            resolved_rescue_disk="${resolved_rescue_disk//$'\r'/}"
+        fi
+        msg_info "Target disk Rescue Mode terdeteksi: $resolved_rescue_disk"
+    fi
+
     msg_info "Menjalankan persiapan partisi MBR + Debian 12 + GRUB di Rescue Mode..."
     local rescue_env
-    printf -v rescue_env 'TARGET_DISK=%q ROOT_PASS=%q' "$TARGET_DISK_RESCUE" "$ROOT_PASS"
+    printf -v rescue_env 'TARGET_DISK=%q ROOT_PASS=%q' "$resolved_rescue_disk" "$ROOT_PASS"
     upload_and_run_script "$SCRIPT_DIR/rescue-prepare-debian.sh" root "$inst_ip" 22 "" "$rescue_env" "bash"
 
     msg_info "Mem-boot instance #$LINODE_ID ke profile Direct Disk..."
     cmd_boot_direct
     wait_ssh_ready "$inst_ip" 22 root 240
 
-    msg_info "Menjalankan persiapan bin456789/reinstall di Debian..."
+    msg_info "Menjalankan persiapan bin456789/reinstall (dengan auto-patch Intel NIC) di Debian..."
     local win_env
     printf -v win_env 'WINDOWS_IMAGE=%q WINDOWS_LANG=%q WINDOWS_USER=%q WINDOWS_PASS=%q WINDOWS_RDP_PORT=%q WINDOWS_SSH_PORT=%q WINDOWS_ALLOW_PING=%q' \
         "$WIN_IMAGE" "$WIN_LANG" "$WIN_USER" "$WIN_PASS" "$RDP_PORT" "$SSH_PORT" "$ALLOW_PING"
@@ -926,7 +1659,7 @@ cmd_auto_install() {
                 if run_ssh_cmd "$WIN_USER" "$inst_ip" "$SSH_PORT" "$WIN_PASS" "ps 2>/dev/null | grep -q '[t]rans.sh'"; then
                     msg_info "/trans.sh sedang berjalan di Alpine. Anda dapat memantau via LISH/SSH."
                 elif run_ssh_cmd "$WIN_USER" "$inst_ip" "$SSH_PORT" "$WIN_PASS" "grep -q '^[[:space:]]*add_driver_intel_nic$' /trans.sh"; then
-                    msg_warn "/trans.sh ditemukan dalam kondisi tidak aktif dan masih memanggil add_driver_intel_nic."
+                    msg_warn "/trans.sh ditemukan tidak aktif dan masih memanggil add_driver_intel_nic."
                     if confirm_destructive "Terapkan fix-intel-nic-and-retry.sh sekarang?" "YA"; then
                         upload_and_run_script "$SCRIPT_DIR/fix-intel-nic-and-retry.sh" "$WIN_USER" "$inst_ip" "$SSH_PORT" "$WIN_PASS" "" "sh"
                     fi
@@ -944,43 +1677,56 @@ cmd_auto_install() {
 # === HELP & MENU ===
 show_usage() {
     cat <<EOF
-Linode API v4 Orchestrator (Linud)
+Linode API v4 + StackScript Orchestrator (Linud)
 
 Penggunaan:
   $(basename "$0") <subcommand> [opsi]
   $(basename "$0")                      (Menu interaktif)
 
-Subcommand:
-  list                                 Tampilkan daftar instance Linode
-  inspect        --id <ID>             Detail instance, disk, dan config profile
-  prepare-linode --id <ID> [opsi]      Tahap 1 & 2: buat disk RAW + Direct Disk + Rescue Mode
-  boot-direct    --id <ID> [opsi]      Tahap 4: boot instance memakai profile Direct Disk
-  watch-boot     --id <ID> [opsi]      Tahap 7: pantau & auto Power On saat offline pasca-Alpine
-  auto-install   --id <ID> [opsi]      Orkestrasi penuh API + SSH (Rescue -> Windows Setup)
+Subcommand Utama (Zero-LISH — Direkomendasikan):
+  deploy           --id <ID> [opsi]     1-perintah deploy Windows (StackScript + Dual-Disk + Resize 100%)
+  create           [opsi]               1-perintah buat VPS Linode baru + langsung deploy Windows
+  stackscript-sync                      Upload / perbarui StackScript ke akun Linode Anda
+  list                                  Tampilkan daftar instance Linode
+  inspect          --id <ID>            Detail instance, disk, dan config profile
+
+Subcommand Cadangan (Mode Rescue / Kontrol Manual):
+  prepare-linode   --id <ID> [opsi]     Tahap 1 & 2: buat disk RAW + Direct Disk + Rescue Mode
+  boot-direct      --id <ID> [opsi]     Tahap 4: boot instance memakai profile Direct Disk
+  watch-boot       --id <ID> [opsi]     Tahap 7: pantau & auto Power On saat offline pasca-Alpine
+  auto-install     --id <ID> [opsi]     Orkestrasi Rescue Mode + SSH
 
 Opsi Umum:
   --id <LINODE_ID>       ID instance Linode target
+  --stackscript-id <ID>  Gunakan StackScript ID spesifik (default: otomatis via stackscript-sync)
   --disk-label <LABEL>   Label disk raw baru (default: windows)
   --config-id <CFG_ID>   Gunakan Config ID spesifik untuk boot-direct / watch-boot
-  --interval <DETIK>     Interval polling watch-boot (default: 10)
+  --interval <DETIK>     Interval polling (default: 10)
   --timeout <DETIK>      Timeout polling watch-boot (default: 1800)
+  --stage1-timeout <S>   Timeout Stage 1 StackScript sebelum gagal (default: 1200)
+  --max-boots <N>        Jumlah auto-boot di watch-boot (default: 1)
   --yes                  Lewati konfirmasi interaktif (hati-hati!)
   --dry-run              Tampilkan request API & SSH tanpa mengeksekusi perubahan
 
-Opsi Khusus auto-install:
+Opsi Khusus deploy / create / auto-install:
   --image <NAMA>         Nama image Windows (default: "Windows 11 Pro")
   --lang <KODE>          Bahasa Windows (default: en-us)
   --win-user <USER>      Username Windows (default: administrator)
   --win-pass <PASS>      Password Windows & Alpine SSH
-  --root-pass <PASS>     Password root sementara untuk Debian Rescue
+  --root-pass <PASS>     Password root sementara Debian (kosong = random kuat pada deploy)
   --rdp-port <PORT>      Port RDP Windows (default: 3389)
   --ssh-port <PORT>      Port SSH sementara Alpine (default: 22)
   --no-ping              Nonaktifkan rule ICMP Ping firewall Windows
-  --target-disk <DEV>    Target disk di Rescue Mode (default: /dev/sdc)
-  --skip-prepare         Lewati prepare-linode (jika sudah di Rescue Mode)
+  --mirror <URL>         Mirror APT Debian (default: http://deb.debian.org/debian)
+  --region <ID>          Region Linode untuk 'create' (mis: ap-south, us-east)
+  --type <ID>            Plan/Type Linode untuk 'create' (mis: g6-standard-2)
+  --label <LABEL>        Label VPS baru untuk 'create'
+  --target-disk <DEV>    Target disk Rescue Mode untuk auto-install (default: auto)
+  --skip-prepare         Lewati prepare-linode pada auto-install
 
 Environment Variable:
-  LINODE_TOKEN           Personal Access Token Linode API v4 (scopes: Linodes Read/Write)
+  LINODE_TOKEN           Personal Access Token Linode API v4
+                         Scopes diperlukan: Linodes (Read/Write) & StackScripts (Read/Write)
 EOF
 }
 
@@ -988,26 +1734,32 @@ interactive_menu() {
     check_base_deps
     ensure_token
     while true; do
-        printf "\n%s╔══════════════════════════════════════════════════════════════════╗%s\n" "$C_CYAN" "$C_RESET"
-        printf "%s║              LINUD API — Linode API v4 Orchestrator              ║%s\n" "$C_CYAN" "$C_RESET"
-        printf "%s╚══════════════════════════════════════════════════════════════════╝%s\n" "$C_CYAN" "$C_RESET"
-        printf "  1) Daftar Linode Instances (list)\n"
-        printf "  2) Inspeksi Disk & Config Instance (inspect)\n"
-        printf "  3) [Tahap 1 & 2] Siapkan Disk RAW + Direct Disk + Rescue Mode\n"
-        printf "  4) [Tahap 4]     Boot Instance ke Direct Disk\n"
-        printf "  5) [Tahap 7]     Watch & Auto Power On setelah Alpine Reboot\n"
-        printf "  6) [Full Auto]   Orkestrasi End-to-End (API + SSH)\n"
-        printf "  0) Keluar\n"
-        printf "Pilihan [0-6]: "
+        printf "\n%s╔══════════════════════════════════════════════════════════════════════╗%s\n" "$C_CYAN" "$C_RESET"
+        printf "%s║       LINUD API — Linode StackScript & API v4 Orchestrator           ║%s\n" "$C_CYAN" "$C_RESET"
+        printf "%s╚══════════════════════════════════════════════════════════════════════╝%s\n" "$C_CYAN" "$C_RESET"
+        printf "  %s1)%s [Zero-LISH] Deploy Windows ke VPS yang Ada (StackScript + API)\n" "$C_GREEN" "$C_RESET"
+        printf "  %s2)%s [Zero-LISH] Buat VPS Linode Baru + Deploy Windows (1-Command)\n" "$C_GREEN" "$C_RESET"
+        printf "  %s3)%s Sinkronkan StackScript ke Akun Linode (stackscript-sync)\n" "$C_CYAN" "$C_RESET"
+        printf "  %s4)%s Daftar Linode Instances (list)\n" "$C_CYAN" "$C_RESET"
+        printf "  %s5)%s Inspeksi Disk & Config Instance (inspect)\n" "$C_CYAN" "$C_RESET"
+        printf "  %s6)%s [Cadangan]  Siapkan Disk RAW + Direct Disk + Rescue Mode\n" "$C_YELLOW" "$C_RESET"
+        printf "  %s7)%s [Kontrol]   Boot Instance ke Direct Disk (boot-direct)\n" "$C_YELLOW" "$C_RESET"
+        printf "  %s8)%s [Kontrol]   Watch & Auto Power On pasca-Alpine (watch-boot)\n" "$C_YELLOW" "$C_RESET"
+        printf "  %s9)%s [Cadangan]  Orkestrasi Rescue Mode + SSH (auto-install)\n" "$C_YELLOW" "$C_RESET"
+        printf "  %s0)%s Keluar\n" "$C_DIM" "$C_RESET"
+        printf "Pilihan [0-9]: "
         local ch=""
         IFS= read -r ch
         case "$ch" in
-            1) cmd_list ;;
-            2) LINODE_ID=""; cmd_inspect ;;
-            3) LINODE_ID=""; cmd_prepare_linode ;;
-            4) LINODE_ID=""; cmd_boot_direct ;;
-            5) LINODE_ID=""; cmd_watch_boot ;;
-            6) LINODE_ID=""; cmd_auto_install ;;
+            1) LINODE_ID=""; IS_FRESH_INSTANCE=0; cmd_deploy ;;
+            2) LINODE_ID=""; CREATE_REGION=""; CREATE_TYPE=""; CREATE_LABEL=""; cmd_create ;;
+            3) cmd_stackscript_sync ;;
+            4) cmd_list ;;
+            5) LINODE_ID=""; cmd_inspect ;;
+            6) LINODE_ID=""; cmd_prepare_linode ;;
+            7) LINODE_ID=""; cmd_boot_direct ;;
+            8) LINODE_ID=""; cmd_watch_boot ;;
+            9) LINODE_ID=""; cmd_auto_install ;;
             0|"") exit 0 ;;
             *) msg_err "Pilihan tidak valid." ;;
         esac
@@ -1042,6 +1794,8 @@ main() {
         case "$1" in
             --id)
                 require_opt_val "$1" "$#" "${2:-}"; LINODE_ID="$2"; shift 2 ;;
+            --stackscript-id)
+                require_opt_val "$1" "$#" "${2:-}"; STACKSCRIPT_ID="$2"; shift 2 ;;
             --disk-label)
                 require_opt_val "$1" "$#" "${2:-}"; DISK_LABEL="$2"; shift 2 ;;
             --config-id)
@@ -1050,6 +1804,10 @@ main() {
                 require_opt_val "$1" "$#" "${2:-}"; POLL_INTERVAL="$2"; shift 2 ;;
             --timeout)
                 require_opt_val "$1" "$#" "${2:-}"; POLL_TIMEOUT="$2"; shift 2 ;;
+            --stage1-timeout)
+                require_opt_val "$1" "$#" "${2:-}"; STAGE1_TIMEOUT="$2"; shift 2 ;;
+            --max-boots)
+                require_opt_val "$1" "$#" "${2:-}"; MAX_BOOTS="$2"; shift 2 ;;
             --image)
                 require_opt_val "$1" "$#" "${2:-}"; WIN_IMAGE="$2"; shift 2 ;;
             --lang)
@@ -1066,6 +1824,14 @@ main() {
                 require_opt_val "$1" "$#" "${2:-}"; SSH_PORT="$2"; shift 2 ;;
             --no-ping)
                 ALLOW_PING=0; shift ;;
+            --mirror)
+                require_opt_val "$1" "$#" "${2:-}"; DEBIAN_MIRROR="$2"; shift 2 ;;
+            --region)
+                require_opt_val "$1" "$#" "${2:-}"; CREATE_REGION="$2"; shift 2 ;;
+            --type)
+                require_opt_val "$1" "$#" "${2:-}"; CREATE_TYPE="$2"; shift 2 ;;
+            --label)
+                require_opt_val "$1" "$#" "${2:-}"; CREATE_LABEL="$2"; shift 2 ;;
             --target-disk)
                 require_opt_val "$1" "$#" "${2:-}"; TARGET_DISK_RESCUE="$2"; shift 2 ;;
             --skip-prepare)
@@ -1092,14 +1858,25 @@ main() {
         msg_err "--timeout harus bilangan bulat positif."
         exit 1
     fi
+    if ! validate_uint "$STAGE1_TIMEOUT" || [ "$STAGE1_TIMEOUT" -le 0 ]; then
+        msg_err "--stage1-timeout harus bilangan bulat positif."
+        exit 1
+    fi
+    if ! validate_uint "$MAX_BOOTS" || [ "$MAX_BOOTS" -le 0 ]; then
+        msg_err "--max-boots harus bilangan bulat positif."
+        exit 1
+    fi
 
     case "$subcmd" in
-        list)           cmd_list ;;
-        inspect)        cmd_inspect ;;
-        prepare-linode) cmd_prepare_linode ;;
-        boot-direct)    cmd_boot_direct ;;
-        watch-boot)     cmd_watch_boot ;;
-        auto-install)   cmd_auto_install ;;
+        list)             cmd_list ;;
+        inspect)          cmd_inspect ;;
+        stackscript-sync) cmd_stackscript_sync ;;
+        deploy)           cmd_deploy ;;
+        create)           cmd_create ;;
+        prepare-linode)   cmd_prepare_linode ;;
+        boot-direct)      cmd_boot_direct ;;
+        watch-boot)       cmd_watch_boot ;;
+        auto-install)     cmd_auto_install ;;
         *)
             msg_err "Subcommand tidak dikenal: $subcmd"
             show_usage
